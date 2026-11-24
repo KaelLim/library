@@ -4,17 +4,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-慈濟週報管理系統 - 自動化將 Google Docs 週報匯入 Supabase 資料庫，使用 Claude AI 進行內容解析與改寫，並整合 FlipHTML5 電子書平台。
+慈濟週報管理系統 - 自動化將 Google Docs 週報匯入 Supabase 資料庫，使用 Claude AI 進行內容解析與改寫、生成 TTS 語音，並以自架 flipbook 閱讀器提供電子書（已不再使用 FlipHTML5）。
 
 ## Architecture
 
 ```
 library/
-├── worker/              # Fastify API (TypeScript)
+├── worker/              # Fastify API (TypeScript) + 匯入 pipeline
+│   └── .claude/skills/  # AI system prompts（parse-weekly、rewrite-for-digital、generate-description），由 skill-loader.ts 讀取
 ├── dashboard/           # Lit Web Components + Vite
+├── books/               # PDF flipbook 閱讀器（PDF.js + vendored StPageFlip），見 books/CLAUDE.md
 ├── supabase-docker/     # 自架 Supabase + Kong Gateway
-└── .claude/skills/      # AI prompts (parse-weekly, rewrite-for-digital)
+└── database.md          # DB schema
 ```
+
+- `worker/src/server.ts` — Fastify 入口；註冊 `/api/v1`（對外公開 API，`routes/api-v1.ts`，tzuchi-weekly 前端使用）、`/books`、`/weekly`、articles 路由，以及 `/books/r/*` 閱讀器
+- `worker/src/worker.ts` — `runImportWorker()`，整條週報匯入 pipeline（見下方 Import Pipeline）
+- `/books/r/<uuid>` 由 worker 渲染 `books/` 的模板（docker-compose 把 `../books` 唯讀掛到 `/app/books`，`BOOKS_DIR`）；`/books/r/ext?src=` 為外部 PDF 閱讀（`ALLOWED_PDF_HOSTS` 白名單）
 
 ### Kong API Gateway (:8000)
 
@@ -33,7 +39,20 @@ library/
 ```bash
 # Worker
 cd worker && npm run dev          # Development (:3001)
-cd worker && npm run build        # Build TypeScript
+cd worker && npm run build        # Build TypeScript (tsc，兼型別檢查)
+cd worker && npm test             # Vitest（tests/**/*.test.ts）
+cd worker && npx vitest run tests/services/edm-format.test.ts   # 單一測試檔
+cd worker && npx vitest run -t "測試名稱"                        # 依名稱過濾
+cd worker && npm run import <md檔> [期數] [email]               # CLI 直接跑匯入 pipeline
+
+# Books 閱讀器
+cd books && npm run build         # rollup → app.js（改 src/ 後必須 build）
+cd books && npm run build:all     # 連同 lib/st-page-flip 一起 build
+cd books && npm test              # Vitest
+cd books && npm run typecheck
+# 注意：books 的 `npm run dev` 用 python http.server :8000，會與 Kong 搶 port
+
+# Dashboard 沒有測試與 lint；`vite build` 不做型別檢查，需要時 `cd dashboard && npx tsc --noEmit`
 
 # Dashboard
 cd dashboard && npm run dev       # Development (:8973)
@@ -53,9 +72,15 @@ cd supabase-docker && docker compose logs -f   # View logs
 | `ai-rewriter.ts` | Claude: 原稿 → 數位版 + description 生成 |
 | `session-streamer.ts` | Claude 即時串流，廣播到 Supabase Realtime |
 | `tts.ts` | TTS 語音生成 (Qwen3-TTS Clone API, SSE 串流) |
-| `image-matcher.ts` | Claude Vision 比對低/高解析度圖片並替換 |
+| `image-code.ts` | 解析 Drive 高解析檔名 `{category}-{article}-{image}` 編號，驗證與文稿 base64 圖片一一對應 |
+| `image-matcher.ts` | 依 `x-x-x` 編號下載 Drive 高解析圖，覆寫 Storage 中同 key 的低解析圖（不再用 Claude Vision） |
+| `google-drive-auth.ts` | Drive Service Account（`GOOGLE_SERVICE_ACCOUNT_FILE` / `_JSON`）JWT 換 access token |
+| `ai-timeout.ts` | AI 串流逾時策略（首 token 預算 vs 中途閒置） |
+| `skill-loader.ts` | 讀 `worker/.claude/skills/<name>/SKILL.md` 當 system prompt |
+| `edm-format.ts` / `weekly-detail.ts` | `/api/v1` 回傳格式（EDM `section{N}` 固定對應 category_id） |
+| `book-upload.ts` | 電子書 PDF 壓縮、封面縮圖、上傳 Storage |
+| `push-notification.ts` | FCM 推播（`/api/v1/push/send`） |
 | `image-compressor.ts` | 圖片壓縮 (sharp) |
-| `fliphtml5.ts` | FlipHTML5 電子書 API (upload, create, update) |
 | `pdf-compressor.ts` | PDF 壓縮 (Ghostscript) |
 | `google-docs.ts` | Google Docs export |
 | `image-processor.ts` | Base64 圖片提取上傳 |
@@ -70,8 +95,8 @@ See `database.md` for full schema.
 - `category` - 8 個固定分類（AI 解析時必須使用既有 category_id 1-8，不可建立新分類）
 
 **電子書系統**
-- `books` - 電子書 (book_id 對應 FlipHTML5, turn_page: left/right)
-- `books_category` - 分類 (folder_id 對應 FlipHTML5 資料夾)
+- `books` - 電子書（PDF 存 Storage，turn_page: left/right）
+- `books_category` - 分類
 
 ## Environment Variables
 
@@ -79,8 +104,8 @@ See `database.md` for full schema.
 # worker/.env (本地開發用；Docker 環境由 docker-compose.yml 傳入)
 SUPABASE_URL=http://localhost:8000
 SUPABASE_SERVICE_KEY=your-service-role-key
-FLIPHTML5_ACCESS_KEY_ID=your-key      # 電子書功能
-FLIPHTML5_ACCESS_KEY_SECRET=your-secret
+GOOGLE_SERVICE_ACCOUNT_FILE=./drive-service-account.json  # Drive 讀取（或 GOOGLE_SERVICE_ACCOUNT_JSON）
+ALLOWED_PDF_HOSTS=tool.tzuchi-org.tw    # /books/r/ext 外部 PDF 白名單
 TTS_API_URL=https://tcm1.tzuchi-org.tw  # TTS/ASR API
 
 # dashboard/.env
@@ -158,9 +183,12 @@ channel.send({ type: 'broadcast', event: 'progress', payload: data });
 
 ## Import Pipeline
 
+`ImportStep` 定義在 `worker/src/types/index.ts`；進度經 Realtime 廣播，失敗時 `failedStep` 帶真正失敗的步驟。
+
 1. `exporting_docs` - Google Docs → markdown
-2. `converting_images` - base64 → bucket URL
-2.5. `replacing_images` - Claude Vision 比對替換高解析度圖片（需提供 Drive 資料夾）
+1.5. `validating_images` - （有 Drive 資料夾時）驗證 Drive 檔名編號與文稿圖片一一對應，不符即中止
+2. `converting_images` - base64 → bucket URL（key 為 `x-x-x` 編號）
+2.5. `replacing_images` - 依編號以 Drive 高解析圖覆寫（失敗則保留低解析繼續）
 3. `uploading_original` - 原始 markdown 上傳
 4. `ai_parsing` - Claude 解析 → JSON（透過 session-streamer 即時串流）
 5. `uploading_clean` - 整理後 markdown 上傳
@@ -168,23 +196,6 @@ channel.send({ type: 'broadcast', event: 'progress', payload: data });
 7. `ai_rewriting` - Claude 改寫 + 生成 description（透過 session-streamer 即時串流）
 8. `importing_digital` - 匯入數位版 (platform='digital')
 9. `generating_audio` - TTS 語音生成 + 上傳 MP3 到 Storage
-
-## FlipHTML5 Integration
-
-```typescript
-import { createFlipBookFromPdf, updateFlipBookConfig, turnPageToRightToLeft } from './services/fliphtml5.js';
-
-// 上傳 PDF 並建立電子書
-const result = await createFlipBookFromPdf(pdfBuffer, 'book.pdf', 'Book Title', {
-  folderId: 7742461,
-  config: { RightToLeft: 'Yes' },  // 中文右翻左
-});
-
-// 更新翻頁設定
-await updateFlipBookConfig(bookId, {
-  RightToLeft: turnPageToRightToLeft('left'),  // 'Yes'
-});
-```
 
 ## API URL 處理
 
@@ -219,6 +230,7 @@ docker compose up -d                            # 重啟其他服務
 - `/login` - Google OAuth
 - `/` - 週報列表
 - `/weekly/:id` - 週報詳情（編輯文稿、試聽語音）
+- `/weekly/:id/article/:articleId` - 單篇文稿編輯
 - `/weekly/:id/import` - 匯入進度
 - `/books` - 電子書管理
 - `/push` - 推播管理（自訂推播 + 歷史紀錄）
