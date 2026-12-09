@@ -14,6 +14,7 @@ export default defineConfig({
         target: 'http://localhost:8000',
         ws: true,
       },
+      '/api': 'http://localhost:3001',
       '/worker': {
         target: 'http://localhost:3001',
         rewrite: (path) => path.replace(/^\/worker/, ''),

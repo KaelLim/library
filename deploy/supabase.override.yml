@@ -1,0 +1,27 @@
+# Supabase 唯一的客製（upstream 檔案零修改）。
+# 由 supabase-docker/.env 的 COMPOSE_FILE 載入：
+#   COMPOSE_FILE=docker-compose.yml:../deploy/supabase.override.yml
+# 需要 Docker Compose >= 2.24（!override）。
+services:
+  # Google OAuth（upstream compose 裡是註解狀態，這裡補上；值來自 supabase-docker/.env）
+  auth:
+    environment:
+      GOTRUE_EXTERNAL_GOOGLE_ENABLED: ${GOOGLE_ENABLED:-true}
+      GOTRUE_EXTERNAL_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?GOOGLE_CLIENT_ID is required}
+      GOTRUE_EXTERNAL_GOOGLE_SECRET: ${GOOGLE_SECRET:?GOOGLE_SECRET is required}
+      GOTRUE_EXTERNAL_GOOGLE_REDIRECT_URI: ${API_EXTERNAL_URL}/callback
+
+  # 電子書 PDF 需要大於 upstream 寫死的 50MB
+  storage:
+    environment:
+      FILE_SIZE_LIMIT: 1073741824 # 1GB
+
+  # 內網化：對 host 發佈的 port 全部只綁 loopback。
+  # 對外入口是 library stack 的 Caddy（經 docker network 連 api-gw:8000，不需要 host port）。
+  api-gw:
+    ports: !override
+      - "127.0.0.1:${API_GW_HTTP_PORT:-8000}:8000/tcp"
+  supavisor:
+    ports: !override
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+      - "127.0.0.1:${POOLER_PROXY_PORT_TRANSACTION}:6543"

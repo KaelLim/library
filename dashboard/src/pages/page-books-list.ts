@@ -17,7 +17,7 @@ import '../components/ui/tc-dialog.js';
 import '../components/books/tc-book-upload-dialog.js';
 import '../components/books/tc-book-edit-dialog.js';
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'http://localhost:8000';
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
 
 interface CategoryTab {
   id: string;

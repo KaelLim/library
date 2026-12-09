@@ -4,7 +4,7 @@ import { Router } from '@vaadin/router';
 import type { Article, Category } from '../../types/index.js';
 import { formatDate } from '../../utils/formatting.js';
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'http://localhost:8000';
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
 
 interface ArticleWithCategory extends Article {
   category?: Category;

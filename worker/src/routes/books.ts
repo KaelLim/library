@@ -23,7 +23,7 @@ import {
 
 export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   // 取得所有電子書分類
-  fastify.get('/categories', async () => {
+  fastify.get('/categories', { preHandler: [requireAuth] }, async () => {
     const categories = await getBooksCategories();
     return { success: true, categories };
   });
@@ -31,7 +31,7 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   // 取得所有電子書
   fastify.get<{
     Querystring: { category_id?: string; limit?: string; offset?: string };
-  }>('/', async (request) => {
+  }>('/', { preHandler: [requireAuth] }, async (request) => {
     const { category_id, limit, offset } = request.query;
     const books = await getBooks({
       categoryId: category_id ? parseInt(category_id, 10) : undefined,
@@ -44,7 +44,7 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   // 取得單一電子書
   fastify.get<{
     Params: { id: string };
-  }>('/:id', async (request, reply) => {
+  }>('/:id', { preHandler: [requireAuth] }, async (request, reply) => {
     const bookId = parseInt(request.params.id, 10);
     const book = await getBookById(bookId);
 
@@ -356,7 +356,7 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // 檢查 PDF 優化功能狀態
-  fastify.get('/compression-status', async () => {
+  fastify.get('/compression-status', { preHandler: [requireAuth] }, async () => {
     const qpdfAvailable = await isQpdfAvailable();
     return {
       success: true,

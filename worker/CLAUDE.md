@@ -22,3 +22,11 @@ env at boot (e.g. `tool.tzuchi-org.tw,another.tzuchi-org.tw`). Empty ⇒
 every request returns `HOST_NOT_ALLOWED`.
 
 Full spec: `docs/superpowers/specs/2026-07-03-external-pdf-reader-design.md`.
+
+## 路由授權與 Supabase 連線
+
+- 對外經 library Caddy（`deploy/Caddyfile`）：`/worker/*` 去前綴後進來，`/api/v1*`、`/books/r*` 原樣進來。Caddy **不做任何授權**（以前 Kong 的 key-auth 已移除）。
+- 非公開路由一律加 `preHandler: [requireAuth]`（Bearer Supabase access token + `allowed_users.is_active`）。刻意公開的只有 `/health`、`/api/v1/*`（各自設定）、`/books/r/*`。
+- `trustProxy: true`：只有 Caddy 會連進來，`request.ip` 即真實 client IP（rate-limit 以它為 key）。
+- `SUPABASE_URL`：Docker 內 `http://api-gw:8000`（upstream Envoy），本機 `npm run dev` 用 `http://localhost:8000`。回傳給外部的 URL 一律用 `SUPABASE_PUBLIC_URL`。
+- Worker 用 service key，不受 RLS 影響；schema 變更改 `../db/schema/*.sql`。

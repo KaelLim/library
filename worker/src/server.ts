@@ -27,7 +27,9 @@ initSupabase();
 
 const fastify = Fastify({
   logger: true,
-  keepAliveTimeout: 65000,  // 65s > Kong's 60s upstream timeout
+  // 只有 Caddy（library network）會連進來；Caddy 已把 X-Forwarded-For 改寫成單一真實 client IP
+  trustProxy: true,
+  keepAliveTimeout: 65000,  // 65s > Caddy upstream keepalive 55s（避免重用已關閉連線）
   connectionTimeout: 0,     // 不限制連線建立時間
 });
 
@@ -40,7 +42,7 @@ await fastify.register(helmet, {
 
 // Enable CORS — 由 ALLOWED_ORIGINS 環境變數控制，fallback 到本機開發預設值
 const allowedOrigins = (process.env.ALLOWED_ORIGINS ||
-  'http://localhost:8973,http://localhost:8000,http://localhost:3001')
+  'http://localhost:8973,http://localhost:8080,http://localhost:3001')
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);
@@ -50,7 +52,7 @@ await fastify.register(cors, {
   credentials: true,
 });
 
-// Rate limiting
+// Rate limiting — key 為 request.ip（trustProxy 下即 Caddy 改寫的 X-Forwarded-For，每個真實 IP 各自計數）
 await fastify.register(rateLimit, {
   max: 100,
   timeWindow: '1 minute',
@@ -303,7 +305,7 @@ fastify.get('/health', async () => {
 });
 
 // Drive 認證模式（給 dashboard 顯示「SA 處理」或「需要 OAuth」用）
-fastify.get('/drive/status', async () => {
+fastify.get('/drive/status', { preHandler: [requireAuth] }, async () => {
   return {
     service_account: isServiceAccountConfigured(),
   };

@@ -1,0 +1,12 @@
+# macOS 本機專用：storage/imgproxy 改用 named volume（bind mount 在 macOS 有 xattr 問題）。
+# 用法：supabase-docker/.env 設
+#   COMPOSE_FILE=docker-compose.yml:../deploy/supabase.override.yml:../deploy/supabase.override.mac.yml
+services:
+  storage:
+    volumes: !override
+      - storage-data:/var/lib/storage
+  imgproxy:
+    volumes: !override
+      - storage-data:/var/lib/storage
+volumes:
+  storage-data:

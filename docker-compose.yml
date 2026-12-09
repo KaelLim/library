@@ -1,0 +1,94 @@
+# Library apps（worker、dashboard、caddy）。Supabase 是另一個 compose project（supabase-docker/，upstream 原樣），
+# 本 project 以 external network 加入它的預設網路，經 api-gw:8000 存取 Supabase。
+# 啟動順序：1) cd supabase-docker && docker compose up -d   2) 回 repo 根目錄 docker compose up -d --build
+name: library
+
+services:
+  worker:
+    container_name: weekly-worker
+    build:
+      context: ./worker
+    restart: unless-stopped
+    environment:
+      PORT: "3001"
+      SUPABASE_URL: http://api-gw:8000
+      SUPABASE_PUBLIC_URL: ${SUPABASE_PUBLIC_URL:?SUPABASE_PUBLIC_URL is required}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY:?SERVICE_ROLE_KEY is required}
+      BOOKS_DIR: /app/books
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:?ALLOWED_ORIGINS is required}
+      ALLOWED_PDF_HOSTS: ${ALLOWED_PDF_HOSTS:-}
+      TTS_API_URL: ${TTS_API_URL:-https://tcm1.tzuchi-org.tw}
+      GOOGLE_SERVICE_ACCOUNT_FILE: /app/drive-service-account.json
+      FIREBASE_SERVICE_ACCOUNT_PATH: /app/firebase-service-account.json
+    volumes:
+      - ./books:/app/books:ro
+      - claude-credentials:/root/.claude
+      # 兩個金鑰檔必須在 up 之前就存在，否則 Docker 會在 host 建出同名「資料夾」
+      - ./worker/firebase-service-account.json:/app/firebase-service-account.json:ro
+      - ./worker/drive-service-account.json:/app/drive-service-account.json:ro
+    networks:
+      - default
+      - supabase
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    healthcheck:
+      test: ["CMD", "curl", "-sSf", "http://localhost:3001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  dashboard:
+    container_name: weekly-dashboard
+    build:
+      context: ./dashboard
+      args:
+        # 刻意不傳 VITE_SUPABASE_URL：程式 fallback 到 window.location.origin（同源，任何網域都能用同一個 image）
+        VITE_SUPABASE_ANON_KEY: ${ANON_KEY:?ANON_KEY is required}
+    restart: unless-stopped
+    networks:
+      - default # 只在 library 內網，碰不到 DB / Supabase
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8973/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    container_name: library-caddy
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      worker:
+        condition: service_started
+      dashboard:
+        condition: service_started
+    ports:
+      - "${PUBLISH_IP:-0.0.0.0}:${HTTP_PORT:-80}:80"
+      - "${PUBLISH_IP:-0.0.0.0}:${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/certs:/etc/caddy/certs:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - default
+      - supabase
+
+networks:
+  supabase:
+    external: true
+    name: ${SUPABASE_NETWORK:-supabase_default}
+
+volumes:
+  claude-credentials:
+  caddy-data:
+  caddy-config:

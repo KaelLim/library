@@ -375,7 +375,7 @@ export const articleRoutes: FastifyPluginAsync = async (fastify) => {
   );
 
   // Get count of articles without description
-  fastify.get('/articles-without-description', async () => {
+  fastify.get('/articles-without-description', { preHandler: [requireAuth] }, async () => {
     const articles = await getArticlesWithoutDescription(10000);
     return {
       count: articles.length,

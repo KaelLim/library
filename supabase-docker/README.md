@@ -1,154 +1,96 @@
-# Supabase Self-Hosted (Kong Gateway)
+<div align="center">
 
-自架 Supabase 後端，使用 Kong 作為單一入口，支援整合任意前端應用。
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/supabase/supabase/3-self-hosted-deployment)
 
-## 快速部署
+</div>
 
-```bash
-# 1. Clone
-git clone https://github.com/KaelLim/supabase-docker.git
-cd supabase-docker
+# Self-Hosted Supabase with Docker
 
-# 2. 設定環境變數
-cp .env.example .env
-nano .env
-# 必改項目：
-#   - POSTGRES_PASSWORD
-#   - JWT_SECRET（使用 openssl rand -base64 32 生成）
-#   - ANON_KEY / SERVICE_ROLE_KEY（見下方說明）
-#   - DASHBOARD_USERNAME / DASHBOARD_PASSWORD
+This is the official Docker Compose setup for self-hosted Supabase. It provides a complete stack with all Supabase services running locally or on your infrastructure.
 
-# 3. 啟動（僅 Supabase）
-docker compose up -d
+## Getting Started
+
+Follow the detailed setup guide in our documentation: [Self-Hosting with Docker](https://supabase.com/docs/guides/self-hosting/docker)
+
+The guide covers:
+- Prerequisites (Git and Docker)
+- Initial setup and configuration
+- Securing your installation
+- Accessing services
+- Updating your instance
+
+## What's Included
+
+This Docker Compose configuration includes the following services:
+
+- **[Studio](https://github.com/supabase/supabase/tree/master/apps/studio)** - A dashboard for managing your self-hosted Supabase project
+- **[Envoy](https://www.envoyproxy.io/)** - API gateway (default; Kong is available as an optional override via `sh run.sh config add kong`)
+- **[Auth](https://github.com/supabase/auth)** - JWT-based authentication API for user sign-ups, logins, and session management
+- **[PostgREST](https://github.com/PostgREST/postgrest)** - Web server that turns your PostgreSQL database directly into a RESTful API
+- **[Realtime](https://github.com/supabase/realtime)** - Elixir server that listens to PostgreSQL database changes and broadcasts them over websockets
+- **[Storage](https://github.com/supabase/storage)** - RESTful API for managing files in S3, with Postgres handling permissions
+- **[imgproxy](https://github.com/imgproxy/imgproxy)** - Fast and secure image processing server
+- **[postgres-meta](https://github.com/supabase/postgres-meta)** - RESTful API for managing Postgres (fetch tables, add roles, run queries)
+- **[PostgreSQL](https://github.com/supabase/postgres)** - Object-relational database with over 30 years of active development
+- **[Edge Runtime](https://github.com/supabase/edge-runtime)** - Web server based on Deno runtime for running JavaScript, TypeScript, and WASM services
+- **[Logflare](https://github.com/Logflare/logflare)** - Log management and event analytics platform
+- **[Vector](https://github.com/vectordotdev/vector)** - High-performance observability data pipeline for logs
+- **[Supavisor](https://github.com/supabase/supavisor)** - Supabase's Postgres connection pooler
+
+## Documentation
+
+- **[Self-Hosting with Docker](https://supabase.com/docs/guides/self-hosting/docker)** - Setup and configuration guides
+- **[CHANGELOG.md](./CHANGELOG.md)** - Track recent updates and changes to services
+- **[versions.md](./versions.md)** - Complete history of Docker image versions for rollback reference
+- **[Ask DeepWiki / Supabase](https://deepwiki.com/supabase/supabase/3-self-hosted-deployment)** - DeepWiki-generated description of self-hosted configuration
+- **[CONFIG.md](./CONFIG.md)** - Configuration reference for all environment variables
+- **[Update your deployment](https://supabase.com/docs/guides/self-hosting/updating)** - Update an existing deployment with `update.sh`
+
+## Updates
+
+Back up your database, then:
+
+```sh
+sh update.sh --dry-run   # optional preview
+sh update.sh
+sh run.sh pull && sh run.sh recreate
 ```
 
-## 存取服務
+See the **[update guide](https://supabase.com/docs/guides/self-hosting/updating)** for conflicts,
+breaking changes, pinning a release, and older installs without `.supabase-version`.
 
-| 服務 | URL | 說明 |
-|------|-----|------|
-| Studio | http://localhost:8000/studio | 管理介面（需 basic-auth） |
-| REST API | http://localhost:8000/rest/v1/ | PostgREST |
-| Auth | http://localhost:8000/auth/v1/ | GoTrue 認證 |
-| Storage | http://localhost:8000/storage/v1/ | 檔案儲存 |
-| Realtime | http://localhost:8000/realtime/v1/ | WebSocket |
-| Edge Functions | http://localhost:8000/functions/v1/ | Deno Functions |
+## Community & Support
 
-## 生成 JWT Keys
+For troubleshooting common issues, see:
+- [GitHub Discussions](https://github.com/orgs/supabase/discussions?discussions_q=is%3Aopen+label%3Aself-hosted) - Questions, feature requests, and workarounds
+- [GitHub Issues](https://github.com/supabase/supabase/issues?q=is%3Aissue%20state%3Aopen%20label%3Aself-hosted) - Known issues
+- [Documentation](https://supabase.com/docs/guides/self-hosting) - Setup and configuration guides
 
-```bash
-# 生成 JWT_SECRET
-openssl rand -base64 32
+Self-hosted Supabase is community-supported. Get help and connect with other users:
 
-# ANON_KEY 和 SERVICE_ROLE_KEY：
-# 使用 https://supabase.com/docs/guides/self-hosting#api-keys
-# 輸入上面生成的 JWT_SECRET
-```
+- [Discord](https://discord.supabase.com) - Real-time chat and community support
+- [Reddit](https://www.reddit.com/r/Supabase/) - Official Supabase subreddit
 
-## 架構
+Share your self-hosting experience:
 
-```
-Kong API Gateway (:8000) — 單一入口
-├── /studio/*        → Supabase Studio (basic-auth)
-├── /rest/v1/*       → PostgREST
-├── /auth/v1/*       → GoTrue (Auth)
-├── /storage/v1/*    → Storage
-├── /realtime/v1/*   → Realtime (WebSocket)
-├── /functions/v1/*  → Edge Functions (Deno)
-└── /*               → 預設: Studio / 或你的 App
-```
+- [GitHub Discussions](https://github.com/orgs/supabase/discussions/39820) - "Self-hosting: What's working (and what's not)?"
 
-## 整合你的應用程式
+## Important Notes
 
-### 方法 1: 加入 docker-compose（推薦）
+### Security
 
-1. 在 `docker-compose.yml` 新增你的 app：
-```yaml
-my-app:
-  container_name: my-app
-  image: your-app-image
-  profiles: [app]
-  restart: unless-stopped
-  # ...
-```
+⚠️ **The default configuration is not secure for production use.**
 
-2. 修改 `volumes/api/kong.yml`：啟用 `[B]` 區塊，設定根路徑指向你的 app
+Before deploying to production, you must:
+- [Update](https://supabase.com/docs/guides/self-hosting/docker#configuring-and-securing-supabase) all default passwords and secrets in the `.env` file
+- Review and update CORS settings
+- Set up a [secure proxy](https://supabase.com/docs/guides/self-hosting/self-hosted-proxy-https) in front of your self-hosted Supabase
+- Review and adjust network security configuration (ACLs, etc.)
+- Set up proper backup procedures
 
-3. 啟動：`docker compose --profile app up -d`
-
-### 方法 2: 外部應用連接
-
-前端直接連接 `http://your-server:8000`：
-```javascript
-import { createClient } from '@supabase/supabase-js'
-const supabase = createClient('http://your-server:8000', 'your-anon-key')
-```
-
-## 目錄結構
-
-```
-supabase-docker/
-├── docker-compose.yml           # 主配置
-├── docker-compose.override.yml  # Storage named volume
-├── .env.example                 # 環境變數範本
-└── volumes/
-    ├── api/kong.yml             # Kong 路由配置
-    ├── db/*.sql                 # 資料庫初始化
-    ├── functions/main/          # Edge Functions 入口
-    ├── logs/vector.yml          # Log 配置
-    └── pooler/pooler.exs        # Connection pooler
-```
-
-## 常用指令
-
-```bash
-# 啟動（僅 Supabase）
-docker compose up -d
-
-# 啟動（含 App）
-docker compose --profile app up -d
-
-# 查看日誌
-docker compose logs -f
-
-# 重啟 Edge Functions
-docker compose restart functions
-
-# 停止
-docker compose down
-
-# 重置（危險！清除所有資料）
-docker compose down -v
-```
-
-## Edge Functions
-
-位於 `volumes/functions/`：
-
-```
-functions/
-└── main/index.ts    # 路由入口
-```
-
-新增函數：
-1. 建立 `volumes/functions/my-function/index.ts`
-2. 在 `main/index.ts` 加入 import 和路由
-3. `docker compose restart functions`
-
-## 自訂 Studio Image
-
-本 repo 使用 `ghcr.io/kaellim/supabase-root:latest`，支援 `/studio` 子路徑部署。
-
-如需自建：
-```bash
-git clone https://github.com/supabase/supabase.git
-cd supabase
-docker build . \
-  -f apps/studio/Dockerfile \
-  --target production \
-  --build-arg NEXT_PUBLIC_BASE_PATH=/studio \
-  -t your-registry/supabase-studio:latest
-```
+See the [main installation guide](https://supabase.com/docs/guides/self-hosting/docker) and the how-tos in the documentation.
 
 ## License
 
-MIT
+This repository is licensed under the Apache 2.0 License. See the main [Supabase repository](https://github.com/supabase/supabase) for details.

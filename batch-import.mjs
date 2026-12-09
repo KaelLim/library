@@ -13,7 +13,9 @@
 
 import { readFileSync } from 'fs';
 
-const BASE_URL = process.env.BASE_URL || 'http://localhost:8000';
+// 經 library Caddy（/worker/* 會去前綴轉給 worker）；Supabase Envoy gateway :8000 沒有 /worker 路由。
+// 本機整套（repo 根 docker compose）為 http://localhost:8080；正式為 https://tcweekly.tzuchi-org.tw
+const BASE_URL = process.env.BASE_URL || 'http://localhost:8080';
 const SERVICE_KEY = process.env.SERVICE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyAgCiAgICAicm9sZSI6ICJzZXJ2aWNlX3JvbGUiLAogICAgImlzcyI6ICJzdXBhYmFzZS1kZW1vIiwKICAgICJpYXQiOiAxNjQxNzY5MjAwLAogICAgImV4cCI6IDE3OTk1MzU2MDAKfQ.DaYlNEoUrrEn2Ig7tqibS-PHK5vgusbcbo7X36XVt4Q';
 const USER_EMAIL = process.env.USER_EMAIL || 'batch-import@system';
 const POLL_INTERVAL = 5000; // 5 秒輪詢一次

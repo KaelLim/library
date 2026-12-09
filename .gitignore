@@ -14,3 +14,13 @@ driveapi*.json
 .env
 .env.local
 .env.*.local
+
+# Caddy TLS 憑證（Cloudflare Origin Certificate）
+deploy/certs/*
+!deploy/certs/.gitkeep
+
+# supabase-docker/ 換成 upstream 原樣後，upstream .gitignore 不再涵蓋的本機資料（含 Claude 憑證、Storage 備份、舊 PG15 資料）
+supabase-docker/volumes/claude-credentials/
+supabase-docker/volumes/storage-backup/
+supabase-docker/volumes/db/data.pg15-bak/
+supabase-docker/*.tar.gz

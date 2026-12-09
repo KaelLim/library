@@ -14,25 +14,35 @@ library/
 │   └── .claude/skills/  # AI system prompts（parse-weekly、rewrite-for-digital、generate-description），由 skill-loader.ts 讀取
 ├── dashboard/           # Lit Web Components + Vite
 ├── books/               # PDF flipbook 閱讀器（PDF.js + vendored StPageFlip），見 books/CLAUDE.md
-├── supabase-docker/     # 自架 Supabase + Kong Gateway
-└── database.md          # DB schema
+├── supabase-docker/     # upstream Supabase self-hosting（master 原樣，Envoy gateway、PG17）；不要改裡面的檔案
+├── deploy/              # Caddyfile、supabase.override{,.mac}.yml（Supabase 唯一客製）、README.md 部署手冊
+├── db/                  # App schema（schema/*.sql，以 db/apply.sh 套用）+ legacy 舊 SQL
+├── docker-compose.yml   # Library stack（project `library`：worker、dashboard、caddy），設定見根 .env.example
+└── database.md          # DB schema 摘要（權威在 db/schema/）
 ```
 
+- 兩個獨立 compose project：`supabase-docker/`（project `supabase`）與 repo 根（project `library`）；library 以 external network 加入 `supabase_default`，經 `http://api-gw:8000` 存取 Supabase
 - `worker/src/server.ts` — Fastify 入口；註冊 `/api/v1`（對外公開 API，`routes/api-v1.ts`，tzuchi-weekly 前端使用）、`/books`、`/weekly`、articles 路由，以及 `/books/r/*` 閱讀器
 - `worker/src/worker.ts` — `runImportWorker()`，整條週報匯入 pipeline（見下方 Import Pipeline）
-- `/books/r/<uuid>` 由 worker 渲染 `books/` 的模板（docker-compose 把 `../books` 唯讀掛到 `/app/books`，`BOOKS_DIR`）；`/books/r/ext?src=` 為外部 PDF 閱讀（`ALLOWED_PDF_HOSTS` 白名單）
+- `/books/r/<uuid>` 由 worker 渲染 `books/` 的模板（docker-compose 把 `./books` 唯讀掛到 `/app/books`，`BOOKS_DIR`）；`/books/r/ext?src=` 為外部 PDF 閱讀（`ALLOWED_PDF_HOSTS` 白名單）
 
-### Kong API Gateway (:8000)
+### 對外路由（Caddy，`deploy/Caddyfile`）
+
+對外唯一入口是 library 的 Caddy（:80/:443，前面是 Cloudflare）。Supabase 只綁 `127.0.0.1`，不直接對外。
 
 ```
-/studio/*     → Supabase Studio (Basic Auth)
-/rest/v1/*    → PostgREST
-/auth/v1/*    → GoTrue
-/storage/v1/* → Storage
-/realtime/v1/*→ Realtime (WebSocket)
-/worker/*     → Worker API
-/*            → Dashboard
+/auth/v1/(authorize|callback|token|user|logout|settings)  → api-gw:8000（GoTrue）
+/rest/v1/*                                                → api-gw:8000（PostgREST）
+/realtime/v1/(websocket|api/broadcast)                    → api-gw:8000（Realtime，WS）
+/storage/v1/object/*                                      → api-gw:8000（Storage）
+其他 /auth /rest /realtime /storage /graphql /functions /pg … → 404（admin、Studio 不對外）
+/worker/*            → worker:3001（去掉 /worker 前綴，300s timeout）
+/api/v1*、/books/r*  → worker:3001（不去前綴）
+/*                   → dashboard:8973
 ```
+
+- Studio：`ssh -L 8000:127.0.0.1:8000 <vm>` 後開 `http://localhost:8000`（basic auth：`supabase-docker/.env` 的 `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD`）
+- Supabase 內部 gateway 是 upstream 的 Envoy（service `api-gw`），不是 Kong；`supabase-docker/volumes/api/kong.yml` 只是 upstream 選配檔，沒有載入
 
 ## Commands
 
@@ -50,7 +60,7 @@ cd books && npm run build         # rollup → app.js（改 src/ 後必須 build
 cd books && npm run build:all     # 連同 lib/st-page-flip 一起 build
 cd books && npm test              # Vitest
 cd books && npm run typecheck
-# 注意：books 的 `npm run dev` 用 python http.server :8000，會與 Kong 搶 port
+# 注意：books 的 `npm run dev` 用 python http.server :8000，會與 Supabase gateway（127.0.0.1:8000）搶 port
 
 # Dashboard 沒有測試與 lint；`vite build` 不做型別檢查，需要時 `cd dashboard && npx tsc --noEmit`
 
@@ -58,10 +68,16 @@ cd books && npm run typecheck
 cd dashboard && npm run dev       # Development (:8973)
 cd dashboard && npm run build     # Production build
 
-# Supabase
-cd supabase-docker && docker compose up -d     # Start all
+# Supabase（upstream 原樣；客製由 supabase-docker/.env 的 COMPOSE_FILE 載入 ../deploy/supabase.override.yml）
+cd supabase-docker && docker compose up -d     # 先起 Supabase
 cd supabase-docker && docker compose logs -f   # View logs
+./db/apply.sh                                  # 在 repo 根執行（不是 supabase-docker/）：套用 app schema/RLS/storage/seed（冪等，可重跑）
+
+# Library stack（repo 根；需根 .env，見 .env.example）
+docker compose up -d --build                   # worker + dashboard + caddy
 ```
+
+部署、本機整套測試、備份、升級 Supabase：見 `deploy/README.md`。
 
 ## Core Services (worker/src/services/)
 
@@ -87,7 +103,9 @@ cd supabase-docker && docker compose logs -f   # View logs
 
 ## Database Schema
 
-See `database.md` for full schema.
+權威 schema 在 `db/schema/*.sql`（`db/apply.sh` 套用；改 schema 時同步改這裡並加 `db/migrations/NNN_*.sql`），`database.md` 為摘要。
+
+**授權模型**：RLS 讀寫皆需 `public.is_allowed_user()`（JWT email 在 `allowed_users` 且 `is_active`）；anon 對表零存取；公開資料只經 worker `/api/v1`（service key）。
 
 **週報系統**
 - `weekly` - 週報期數 (week_number PK, status: draft/published/archived)
@@ -101,19 +119,27 @@ See `database.md` for full schema.
 ## Environment Variables
 
 ```bash
-# worker/.env (本地開發用；Docker 環境由 docker-compose.yml 傳入)
-SUPABASE_URL=http://localhost:8000
+# worker/.env（只給本機 npm run dev；Docker 環境由根 docker-compose.yml 傳入）
+SUPABASE_URL=http://localhost:8000        # upstream Envoy gateway（127.0.0.1）
 SUPABASE_SERVICE_KEY=your-service-role-key
+SUPABASE_PUBLIC_URL=http://localhost:8000
 GOOGLE_SERVICE_ACCOUNT_FILE=./drive-service-account.json  # Drive 讀取（或 GOOGLE_SERVICE_ACCOUNT_JSON）
 ALLOWED_PDF_HOSTS=tool.tzuchi-org.tw    # /books/r/ext 外部 PDF 白名單
 TTS_API_URL=https://tcm1.tzuchi-org.tw  # TTS/ASR API
 
-# dashboard/.env
-VITE_SUPABASE_URL=http://localhost:8000
-VITE_SUPABASE_ANON_KEY=your-anon-key
+# dashboard/.env（只給 npm run dev）
+VITE_SUPABASE_URL=                      # 留空 → 同源（dev 經 vite proxy 轉 :8000，正式經 Caddy）
+VITE_SUPABASE_ANON_KEY=your-anon-key    # 不要再設 VITE_WORKER_URL（預設 /worker 即正確）
 
-# supabase-docker/.env (Docker 環境)
-SUPABASE_PUBLIC_URL=http://localhost:8000  # 正式: https://librarypj.tzuchi-org.tw
+# 根 .env（library stack，見 .env.example）
+SUPABASE_PUBLIC_URL / ANON_KEY / SERVICE_ROLE_KEY（與 supabase-docker/.env 相同）/ CLAUDE_CODE_OAUTH_TOKEN
+ALLOWED_ORIGINS / ALLOWED_PDF_HOSTS / PUBLISH_IP / HTTP_PORT / HTTPS_PORT / SUPABASE_NETWORK
+
+# supabase-docker/.env（cp .env.example + sh utils/generate-keys.sh --update-env，再改）
+COMPOSE_FILE=docker-compose.yml:../deploy/supabase.override.yml   # macOS 再加 :../deploy/supabase.override.mac.yml
+SUPABASE_PUBLIC_URL / SITE_URL / ADDITIONAL_REDIRECT_URLS
+API_EXTERNAL_URL=https://tcweekly.tzuchi-org.tw/auth/v1   # 必須含 /auth/v1；Google redirect = ${API_EXTERNAL_URL}/callback
+GOOGLE_CLIENT_ID / GOOGLE_SECRET
 ```
 
 ## Key Patterns
@@ -123,7 +149,7 @@ SUPABASE_PUBLIC_URL=http://localhost:8000  # 正式: https://librarypj.tzuchi-or
 - **Fixed categories** - category_id 1-8 固定不變，AI 解析只能從中選擇，不可新增
 - **turn_page** - Books: 'left' (中文右翻左) / 'right' (英文左翻右)
 - **Audit logging** - All DB operations logged to `audit_logs`
-- **Storage** - 使用 Docker named volume（macOS xattr 相容），需用 `docker cp` 備份
+- **Storage** - VM 用 upstream bind mount `supabase-docker/volumes/storage`（直接 tar 備份）；macOS 用 `deploy/supabase.override.mac.yml` 的 named volume（xattr 相容）。Buckets `weekly`、`books` 由 `db/schema/04_storage.sql` 建立
 
 ## Claude Agent SDK
 
@@ -199,31 +225,28 @@ channel.send({ type: 'broadcast', event: 'progress', payload: data });
 
 ## API URL 處理
 
-- **`SUPABASE_URL`** (`http://kong:8000`) — Docker 內部用，Worker 存取 Supabase 服務
-- **`SUPABASE_PUBLIC_URL`** — 對外公開 URL（本地 `http://localhost:8000`，正式 `https://librarypj.tzuchi-org.tw`）
+- **`SUPABASE_URL`** (`http://api-gw:8000`) — Docker 內部用，Worker 存取 Supabase 服務（本機 dev 為 `http://localhost:8000`）
+- **`SUPABASE_PUBLIC_URL`** — 對外公開 URL（本機 dev `http://localhost:8000`、本機整套 `http://localhost:8080`，正式 `https://tcweekly.tzuchi-org.tw`，之後切 `https://librarypj.tzuchi-org.tw`）
 - API 回傳的 URL（mp3_url、pdf_path、thumbnail_url、reader_url）必須用 `SUPABASE_PUBLIC_URL`，不可用內部 `SUPABASE_URL`
 - 資料庫存相對路徑，API 層用 `toPublicUrl()` 組裝完整 URL
-- **`/worker/*` 路由需要 `apikey` header**（Kong key-auth），使用 `fetchWorker()` 會自動帶；直接 `fetch()` 需手動加 `apikey` + `Authorization`
+- **`/worker/*` 授權**：Caddy 只做去前綴，不檢查 apikey；授權一律由 worker `requireAuth`（Bearer Supabase access token + `allowed_users`）。新增非公開路由務必加 `preHandler: [requireAuth]`；`/health` 公開。Dashboard 用 `fetchWorker()` 會自動帶 Bearer
 
 ## Production Deployment Notes
 
-### Kong Port Binding
-- Kong ports 必須綁定 `0.0.0.0`（不可用 `127.0.0.1`），因為正式環境有外部 nginx 反向代理轉發流量到 Kong:8000
-- `127.0.0.1` 綁定會導致外部 502 錯誤
+- Supabase 所有 host port 只綁 `127.0.0.1`（`deploy/supabase.override.yml`）；對外唯一入口是 library Caddy（:80/:443，Cloudflare 橘雲）
+- `supabase-docker/` 保持 upstream 原樣（`diff -rq` 對 upstream 零差異），客製只放 `deploy/`
+- 完整部署 / 更新 / 備份 / 升級步驟見 `deploy/README.md`；日常更新：
 
-### 正式環境部署步驟
 ```bash
-# 在正式伺服器上
-cd supabase-docker
 git pull
-docker compose up -d --build worker dashboard  # 重建有更新的容器
-docker compose up -d                            # 重啟其他服務
+docker compose up -d --build          # repo 根：重建 worker / dashboard
+docker compose restart caddy          # 若 deploy/Caddyfile 有變更（單檔 bind mount，git pull 換 inode 後 reload 讀不到新檔）
+db/apply.sh                           # 若 db/schema 有變更
 ```
 
 ### Dashboard Push Notification 路由
-- Dashboard 的 `sendPushNotification` 使用 `/api/v1/push/send`（公開路由，不走 `/worker/*` 的 key-auth）
+- Dashboard 的 `sendPushNotification` 使用 `/api/v1/push/send`（公開路由前綴，不走 `/worker/*`）
 - Worker 的 `requireAuth` middleware 驗證 Supabase access token
-- **注意**：正式環境 worker 容器需要重新 build 才有此端點
 
 ## Dashboard Pages
 

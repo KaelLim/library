@@ -1,0 +1,80 @@
+# Library 對外入口（compose project "library"）。Supabase 本體只在 docker network 內。
+{
+	servers {
+		# Cloudflare 回源 IP 段（https://www.cloudflare.com/ips/）。只有來自這些 IP 的請求，
+		# Cf-Connecting-Ip / X-Forwarded-For 才會被採信為 client IP；其他來源一律用 TCP 對端 IP。
+		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		client_ip_headers Cf-Connecting-Ip
+	}
+}
+
+# 往後端送乾淨的 client IP（後端只看 X-Forwarded-For 單一值 / X-Real-IP，不看 Cf-*）
+(upstream_headers) {
+	header_up X-Forwarded-For {client_ip}
+	header_up X-Real-IP {client_ip}
+	header_up -Cf-Connecting-Ip
+	header_up -True-Client-Ip
+}
+
+(library) {
+	route {
+		# 1. 路徑穿越（含 %2e%2e、..%2f、反斜線）直接拒絕
+		@traversal expression `{http.request.uri.path}.matches("(^|/)\\.\\.(/|$)") || {http.request.uri.path}.contains("\\")`
+		respond @traversal 400
+
+		# 1b. Envoy 對 /storage/v1/* 回應一律改寫成 `Content-Security-Policy: ...; sandbox`，
+		#     Chrome 的 PDF viewer 不在 sandbox 文件中執行 → dashboard「開啟 PDF」與 /api/v1 的 pdf_url 直接開會被擋。
+		#     只對 books bucket 的公開 PDF 拿掉這個 header（`-Field` 刪除會自動 defer 到上游回應之後）；其餘 storage 路徑保留 sandbox。
+		@books_pdf path_regexp books_pdf ^/storage/v1/object/public/books/.+\.pdf$
+		header @books_pdf -Content-Security-Policy
+
+		# 2. Supabase：只放行瀏覽器實際用到的端點（大小寫敏感、比對已清理的路徑）
+		@supabase path_regexp supabase ^/(auth/v1/(authorize|callback|token|user|logout|settings)|rest/v1/[^/].*|realtime/v1/websocket|storage/v1/object/[^/].*)$
+		reverse_proxy @supabase api-gw:8000 {
+			import upstream_headers
+		}
+
+		# 3. 其餘 Supabase 前綴（admin、graphql、functions、pg、studio…）不對外
+		@supabase_blocked path_regexp supabase_blocked (?i)^/(auth|rest|realtime|storage|graphql|functions|pg|analytics|api/platform|api/mcp|mcp)(/|$)
+		respond @supabase_blocked 404
+
+		# 4. dashboard 管理 API：/worker/* 去前綴 → worker（長請求 300s）
+		handle_path /worker/* {
+			reverse_proxy worker:3001 {
+				import upstream_headers
+				transport http {
+					read_timeout 300s
+					write_timeout 300s
+					keepalive 55s
+				}
+			}
+		}
+
+		# 5. 公開 API 與閱讀器（不去前綴）
+		@worker path /api/v1 /api/v1/* /books/r /books/r/*
+		reverse_proxy @worker worker:3001 {
+			import upstream_headers
+			transport http {
+				read_timeout 300s
+				write_timeout 300s
+				keepalive 55s
+			}
+		}
+
+		# 6. 其他 → dashboard SPA（nginx）
+		reverse_proxy dashboard:8973 {
+			import upstream_headers
+		}
+	}
+}
+
+# 預設：純 HTTP（Cloudflare SSL 模式 Flexible）。:80 catch-all 讓 VM IP / localhost 也能測。
+http://tcweekly.tzuchi-org.tw, http://librarypj.tzuchi-org.tw, :80 {
+	import library
+}
+
+# TLS（選用，Cloudflare SSL 模式 Full (strict)）：放好 deploy/certs/origin.pem、origin.key 後取消註解
+# https://tcweekly.tzuchi-org.tw, https://librarypj.tzuchi-org.tw {
+# 	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+# 	import library
+# }

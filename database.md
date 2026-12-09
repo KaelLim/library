@@ -1,3 +1,20 @@
+# Database Schema（摘要）
+
+> **權威 schema 在 `db/schema/*.sql`**（以 `db/apply.sh` 套用，冪等），本檔僅為摘要；兩者不一致時以 `db/schema/` 為準。
+> 下方 SQL 是早期版本，以下欄位/表/授權未反映在其中，請看 `db/schema/`：
+
+- `weekly`：`import_step`、`import_progress`、`drive_folder_url`（Drive 高解析圖資料夾 URL）
+- `allowed_users`：`role`（`admin`/`editor`/`viewer`，預設 `viewer`）；沒有 `name` 欄位
+- `audit_logs.action`：15 個值（見 `01_tables.sql` 的 `audit_logs_action_check`）
+- `books_category`：`name_en`；`slug='public'` 的分類會曝光在 `/api/v1/public/books/*`；固定 seed id 1–11
+- `books`：`book_id uuid`（= `/books/r/<book_id>`）、`copyright` check；**沒有** `book_url`、`cover_image`
+- `push_subscriptions`（`token` unique、`active`）：FCM 訂閱，由 worker 以 service key 管理
+- 函式：`is_allowed_user()`、`increment_book_hits(book_id bigint)`（僅 service_role）、`get_latest_weekly_for_edm()`（anon 可呼叫，EDM 用）、`archive_old_audit_logs()`（僅 service_role）
+- Storage：public buckets `weekly`、`books`（`04_storage.sql`）
+
+**授權模型（RLS）**：所有 public 表啟用 RLS。anon 對表零存取；authenticated 讀寫皆需 `public.is_allowed_user()`（JWT email 在 `allowed_users` 且 `is_active`），`category`/`audit_logs` 僅可讀，`allowed_users` 只看得到自己；service_role（worker）完整存取。`storage.objects` 在 `weekly`/`books` 兩 bucket 同樣需 `is_allowed_user()`（公開讀取走 public bucket URL）。詳見 `db/README.md`。
+
+```sql
 create table public.weekly (
   week_number integer not null,
   status text not null default 'draft',
@@ -136,3 +153,4 @@ create table public.books (
 create index idx_books_category_id on public.books using btree (category_id);
 create index idx_books_created_at on public.books using btree (created_at desc);
 create index idx_books_title on public.books using btree (title);
+```

@@ -171,12 +171,11 @@ export interface DriveStatusResponse {
 }
 
 export async function checkDriveStatus(): Promise<DriveStatusResponse> {
-  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
-  const response = await fetch('/worker/drive/status', {
-    headers: { apikey: anonKey },
-  });
-  if (!response.ok) return { service_account: false };
-  return response.json();
+  try {
+    return await fetchWorker<DriveStatusResponse>('/drive/status', { method: 'GET' });
+  } catch {
+    return { service_account: false };
+  }
 }
 
 export async function checkClaudeStatus(): Promise<ClaudeStatusResponse> {
@@ -201,7 +200,7 @@ export interface PushNotificationResponse {
 export async function sendPushNotification(
   request: PushNotificationRequest
 ): Promise<PushNotificationResponse> {
-  // 走公開 API 路由（/api/v1/*），不走 /worker/*（需 Kong API key）
+  // 走公開 API 路由 /api/v1/*；授權由 worker requireAuth 驗 Bearer
   // Worker 的 requireAuth 仍會驗證 Supabase token
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',

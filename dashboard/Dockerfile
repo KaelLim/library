@@ -2,7 +2,7 @@
 FROM node:20-slim AS builder
 
 # Build arguments for Vite
-ARG VITE_SUPABASE_URL=http://localhost:8000
+ARG VITE_SUPABASE_URL=
 ARG VITE_SUPABASE_ANON_KEY
 
 WORKDIR /app
