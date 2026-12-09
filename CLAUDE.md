@@ -28,7 +28,7 @@ library/
 
 ### 對外路由（Caddy，`deploy/Caddyfile`）
 
-對外唯一入口是 library 的 Caddy（:80/:443，前面是 Cloudflare）。**Supabase 只在內網**：host port 只綁 `127.0.0.1`，
+對外唯一入口是 library 的 Caddy（只聽 :443 HTTPS，前面是 Cloudflare 橘雲 + SSL Full；不聽 :80、不轉址；只接受 Cloudflare IP；唯一網域 `https://tcweekly.tzuchi-org.tw`，其他 Host／IP 直連 TLS 握手失敗）。**Supabase 只在內網**：host port 只綁 `127.0.0.1`，
 Caddy 只放行 Google 登入與 session 所需的 GoTrue 端點；資料讀寫、Storage、進度推送全部經 worker（service role + `requireAuth`）。
 
 ```
@@ -140,12 +140,12 @@ VITE_SUPABASE_ANON_KEY=your-anon-key    # 不要再設 VITE_WORKER_URL（預設 
 
 # 根 .env（library stack，見 .env.example）
 SUPABASE_PUBLIC_URL / ANON_KEY / SERVICE_ROLE_KEY（與 supabase-docker/.env 相同）/ CLAUDE_CODE_OAUTH_TOKEN
-ALLOWED_ORIGINS / ALLOWED_PDF_HOSTS / PUBLISH_IP / HTTP_PORT / HTTPS_PORT / SUPABASE_NETWORK
+ALLOWED_ORIGINS / ALLOWED_PDF_HOSTS / PUBLISH_IP / HTTPS_PORT / SUPABASE_NETWORK（選填：SITE_ADDRESS / ORIGIN_ALLOW，只有本機整套測試才設 `localhost` / `private_ranges`）
 
 # supabase-docker/.env（cp .env.example + sh utils/generate-keys.sh --update-env，再改）
 COMPOSE_FILE=docker-compose.yml:../deploy/supabase.override.yml   # macOS 再加 :../deploy/supabase.override.mac.yml
 SUPABASE_PUBLIC_URL / SITE_URL / ADDITIONAL_REDIRECT_URLS
-API_EXTERNAL_URL=https://librarypj.tzuchi-org.tw/auth/v1  # 必須含 /auth/v1；Google redirect = ${API_EXTERNAL_URL}/callback
+API_EXTERNAL_URL=https://tcweekly.tzuchi-org.tw/auth/v1  # 必須含 /auth/v1；Google redirect = ${API_EXTERNAL_URL}/callback
 GOOGLE_CLIENT_ID / GOOGLE_SECRET
 ```
 
@@ -238,7 +238,7 @@ const sub = subscribeToImportProgress(weeklyId, onProgress, onSessionOutput);  /
 ## API URL 處理
 
 - **`SUPABASE_URL`** (`http://api-gw:8000`) — Docker 內部用，Worker 存取 Supabase 服務（本機 dev 為 `http://localhost:8000`）
-- **`SUPABASE_PUBLIC_URL`** — 對外公開 URL（正式 `https://librarypj.tzuchi-org.tw`；`tcweekly.tzuchi-org.tw` 為過渡別名；本機整套 `http://localhost:8080`；本機 dev `http://localhost:8973`（vite 把 `/storage` 轉給 worker 代理；`:8000` 直連本機 Envoy 也可，但 PDF 帶 sandbox CSP））
+- **`SUPABASE_PUBLIC_URL`** — 對外公開 URL（正式 `https://tcweekly.tzuchi-org.tw`（唯一對外網域）；本機整套 `https://localhost:8443`（根 `.env` 設 `SITE_ADDRESS=localhost`、`ORIGIN_ALLOW=private_ranges`）；本機 dev `http://localhost:8973`（vite 把 `/storage` 轉給 worker 代理；`:8000` 直連本機 Envoy 也可，但 PDF 帶 sandbox CSP））
 - API 回傳的 URL（mp3_url、pdf_path、thumbnail_url、reader_url）必須用 `SUPABASE_PUBLIC_URL`，不可用內部 `SUPABASE_URL`；形狀仍是 `/storage/v1/object/public/<bucket>/<path>`，對外由 worker 代理
 - 資料庫存相對路徑，API 層用 `toPublicUrl()` 組裝完整 URL
 - **授權模型**：worker 用 service role（繞過 RLS），所以 **`/worker/*` 的每個非公開路由都必須 `preHandler: [requireAuth]`**（Bearer Supabase access token → `auth.getUser` + `allowed_users.is_active`；role 目前不強制）。
@@ -247,8 +247,8 @@ const sub = subscribeToImportProgress(weeklyId, onProgress, onSessionOutput);  /
 
 ## Production Deployment Notes
 
-- Supabase 所有 host port 只綁 `127.0.0.1`（`deploy/supabase.override.yml`）；對外唯一入口是 library Caddy（:80/:443，Cloudflare 橘雲），只放行 GoTrue 登入白名單
-- 正式主網域 `librarypj.tzuchi-org.tw`（Google redirect URI `https://librarypj.tzuchi-org.tw/auth/v1/callback`）；EDM 只能用 `/api/v1/weekly/latest/edm`（`/rest/v1/rpc/*` 已不對外）
+- Supabase 所有 host port 只綁 `127.0.0.1`（`deploy/supabase.override.yml`）；對外唯一入口是 library Caddy（只聽 :443，Cloudflare 橘雲 + SSL Full，自簽憑證 `tls internal`；只接受 Cloudflare IP），只放行 GoTrue 登入白名單
+- 唯一對外網域 `tcweekly.tzuchi-org.tw`（Google redirect URI `https://tcweekly.tzuchi-org.tw/auth/v1/callback`；`librarypj` 已不使用）；外部消費者 tzuchi-weekly 的 `API_BASE_URL` 與 CSP 須由 librarypj 改為 tcweekly；EDM 只能用 `/api/v1/weekly/latest/edm`（`/rest/v1/rpc/*` 已不對外）
 - `supabase-docker/` 保持 upstream 原樣（`diff -rq` 對 upstream 零差異），客製只放 `deploy/`
 - 完整部署 / 更新 / 備份 / 升級步驟見 `deploy/README.md`；日常更新：
 

@@ -3,13 +3,14 @@
 ## 架構
 
 ```
-Cloudflare（橘雲）──► library-caddy :80/:443 ──┬─► api-gw:8000（Supabase Envoy）：只放行 Google 登入 + session 的 GoTrue 端點
+Cloudflare（橘雲，SSL Full）──► library-caddy :443 ──┬─► api-gw:8000（Supabase Envoy）：只放行 Google 登入 + session 的 GoTrue 端點
                      （repo 根 docker-compose） │      GET /auth/v1/{authorize,user}、GET|POST /auth/v1/callback、
                                                 │      POST /auth/v1/token?grant_type={refresh_token,pkce}、POST /auth/v1/logout
                                                 ├─► worker:3001：/worker/*（去前綴，含 SSE /worker/events/*）、/api/v1*、/books/r*、
                                                 │      GET|HEAD /storage/v1/object/public/{weekly,books}/*（worker 串流代理 → api-gw → Storage）
                                                 └─► dashboard:8973（其他）
 其他 /rest、/realtime、/storage/*、/auth/*、/graphql、/functions、/pg… → Caddy 直接 404
+（只聽 443、只收 tcweekly.tzuchi-org.tw、只接受 Cloudflare IP；細節見 §2.7）
 
 worker ──(docker network, service role)──► api-gw:8000 ──► PostgREST / Storage / Realtime / GoTrue
 ```
@@ -51,7 +52,7 @@ COMPOSE_PROJECT_NAME=library-supabase
 SUPABASE_PUBLIC_URL=http://localhost:8000
 API_EXTERNAL_URL=http://localhost:8000/auth/v1
 SITE_URL=http://localhost:8973
-ADDITIONAL_REDIRECT_URLS=http://localhost:8973,http://localhost:8080
+ADDITIONAL_REDIRECT_URLS=http://localhost:8973,https://localhost:8443
 ENABLE_EMAIL_SIGNUP=false
 ENABLE_PHONE_SIGNUP=false
 ENABLE_ANONYMOUS_USERS=false
@@ -96,21 +97,23 @@ cd dashboard && npm run dev     # http://localhost:8973
 cp .env.example .env            # repo 根
 ```
 
-根 `.env`：`SUPABASE_PUBLIC_URL=http://localhost:8080`（Google 登入仍需 1.1 的 `:8000` callback；若要讓 `:8080` 也能登入，
-`supabase-docker/.env` 改 `API_EXTERNAL_URL=http://localhost:8080/auth/v1`、`SITE_URL=http://localhost:8080`，Google Console 加 `http://localhost:8080/auth/v1/callback`）、`ANON_KEY` / `SERVICE_ROLE_KEY`（同 `supabase-docker/.env`）、
-`PUBLISH_IP=127.0.0.1`、`HTTP_PORT=8080`、`HTTPS_PORT=8443`、`SUPABASE_NETWORK=library-supabase_default`。
+根 `.env`：`SUPABASE_PUBLIC_URL=https://localhost:8443`、`ANON_KEY` / `SERVICE_ROLE_KEY`（同 `supabase-docker/.env`）、
+`PUBLISH_IP=127.0.0.1`、`HTTPS_PORT=8443`、`SUPABASE_NETWORK=library-supabase_default`、
+`SITE_ADDRESS=localhost`、`ORIGIN_ALLOW=private_ranges`（本機連線不是 Cloudflare IP，不設會被 abort；`HTTP_PORT` 已不存在，Caddy 不聽 80）。
+Caddy 用自簽憑證，瀏覽器需接受警告（或信任 Caddy 本機 CA）。Google 登入仍需 1.1 的 `:8000` callback；若要讓 `https://localhost:8443` 也能登入，
+`supabase-docker/.env` 改 `API_EXTERNAL_URL=https://localhost:8443/auth/v1`、`SITE_URL=https://localhost:8443`，Google Console 加 `https://localhost:8443/auth/v1/callback`。
 確認 `worker/firebase-service-account.json`、`worker/drive-service-account.json` 已存在（不存在時 Docker 會在 host 建出同名資料夾）。
 
 ```bash
-docker compose up -d --build    # → http://localhost:8080
+docker compose up -d --build    # → https://localhost:8443
 ```
 
 此時不要同時跑 `npm run dev` 的 worker（兩個 worker 會各自處理匯入）。
 
-tzuchi-weekly 本機：`.env.development` 的 `API_BASE_URL` 與 `next.config.mjs` CSP 中的 `http://localhost:8000` 改為 `http://localhost:8080`
-（圖片/MP3/PDF 改由 `:8080/storage/v1/object/public/*` → worker 代理提供）。
+tzuchi-weekly 本機：`.env.development` 的 `API_BASE_URL` 與 `next.config.mjs` CSP 中的 `http://localhost:8000` 改為 `https://localhost:8443`（Node 需信任自簽憑證，或設 `NODE_TLS_REJECT_UNAUTHORIZED=0` 僅限本機）
+（圖片/MP3/PDF 改由 `:8443/storage/v1/object/public/*` → worker 代理提供）。
 
-`batch-import.mjs` 預設 `BASE_URL=http://localhost:8080`（經 Caddy）。注意 `/worker/import` 需要 dashboard 使用者的 Bearer access token，腳本目前沒帶 `Authorization`，使用前需自行補上。
+`batch-import.mjs` 預設 `BASE_URL=http://localhost:8080`（舊值，Caddy 已不聽 HTTP；需自行改為 `https://localhost:8443`）。注意 `/worker/import` 需要 dashboard 使用者的 Bearer access token，腳本目前沒帶 `Authorization`，使用前需自行補上。
 
 ---
 
@@ -118,12 +121,12 @@ tzuchi-weekly 本機：`.env.development` 的 `API_BASE_URL` 與 `next.config.mj
 
 ### 2.0 防火牆
 
-GCE firewall 只開：tcp:22（管理 IP / IAP）、tcp:80（及 443，若用 TLS）限 Cloudflare IP 段。
-刪掉任何 8000 / 8443 / 5432 / 6543 / 4000 規則。Docker 發佈的 port 會繞過 firewalld，不能只靠 VM 內防火牆。
+GCE firewall 只開：tcp:22（管理 IP / IAP）、tcp:443（理想上限 Cloudflare IP 段）。80 不需要，可關閉。
+刪掉任何 80 / 8000 / 8443 / 5432 / 6543 / 4000 規則。Docker 發佈的 port 會繞過 firewalld，不能只靠 VM 內防火牆。
 
 ### 2.1 停舊服務（破壞性，先確認）
 
-舊的 host-network Caddy / nginx（佔 :80）、舊 `weekly` project（`docker compose -p weekly down -v`）、舊 `supabase-docker/volumes/db/data` 與 `volumes/storage`。
+舊的 host-network Caddy / nginx（佔 :80/:443）、舊 `weekly` project（`docker compose -p weekly down -v`）、舊 `supabase-docker/volumes/db/data` 與 `volumes/storage`。
 
 ### 2.2 Supabase
 
@@ -138,10 +141,10 @@ cp .env.example .env && sh utils/generate-keys.sh --update-env && chmod 600 .env
 
 ```dotenv
 COMPOSE_FILE=docker-compose.yml:../deploy/supabase.override.yml
-SUPABASE_PUBLIC_URL=https://librarypj.tzuchi-org.tw
-API_EXTERNAL_URL=https://librarypj.tzuchi-org.tw/auth/v1     # 必須含 /auth/v1；GoTrue 的 Google redirect = ${API_EXTERNAL_URL}/callback
-SITE_URL=https://librarypj.tzuchi-org.tw
-ADDITIONAL_REDIRECT_URLS=https://librarypj.tzuchi-org.tw,https://tcweekly.tzuchi-org.tw   # dashboard redirectTo = window.location.origin
+SUPABASE_PUBLIC_URL=https://tcweekly.tzuchi-org.tw
+API_EXTERNAL_URL=https://tcweekly.tzuchi-org.tw/auth/v1     # 必須含 /auth/v1；GoTrue 的 Google redirect = ${API_EXTERNAL_URL}/callback
+SITE_URL=https://tcweekly.tzuchi-org.tw
+ADDITIONAL_REDIRECT_URLS=https://tcweekly.tzuchi-org.tw   # dashboard redirectTo = window.location.origin
 ENABLE_EMAIL_SIGNUP=false
 ENABLE_PHONE_SIGNUP=false
 ENABLE_ANONYMOUS_USERS=false
@@ -184,9 +187,9 @@ docker exec -i supabase-db psql -U postgres -c \
 cp .env.example .env && chmod 600 .env
 ```
 
-根 `.env`：`SUPABASE_PUBLIC_URL=https://librarypj.tzuchi-org.tw`、`ANON_KEY` / `SERVICE_ROLE_KEY`（同 supabase `.env`）、
+根 `.env`：`SUPABASE_PUBLIC_URL=https://tcweekly.tzuchi-org.tw`、`ANON_KEY` / `SERVICE_ROLE_KEY`（同 supabase `.env`）、
 `CLAUDE_CODE_OAUTH_TOKEN`、`ALLOWED_ORIGINS`、`ALLOWED_PDF_HOSTS`、`SUPABASE_NETWORK=supabase_default`、
-`PUBLISH_IP=0.0.0.0`、`HTTP_PORT=80`、`HTTPS_PORT=443`。
+`PUBLISH_IP=0.0.0.0`、`HTTPS_PORT=443`（`SITE_ADDRESS` / `ORIGIN_ALLOW` 不要設，用預設）。
 放好 `worker/drive-service-account.json`、`worker/firebase-service-account.json`（`chmod 600`）——**一定要在 `docker compose up` 之前**，
 否則 Docker 會在該路徑建出同名「目錄」，之後要先 `rm -r` 那個目錄再放檔案。
 
@@ -197,20 +200,23 @@ cp .env.example .env && chmod 600 .env
 ```bash
 docker compose up -d --build
 docker compose ps                                   # worker healthy、caddy running
+docker exec library-caddy wget -qO- http://worker:3001/health   # VM 上的內部檢查（從 VM 本機連 Caddy 不是 Cloudflare IP，會被 abort）
 docker exec -it weekly-worker claude auth login     # 只有沒設 CLAUDE_CODE_OAUTH_TOKEN 時；dashboard /claude/status 確認
 ```
 
 ### 2.5 Google 與 Cloudflare
 
-- Google Cloud Console → OAuth client → Authorized redirect URIs：`https://librarypj.tzuchi-org.tw/auth/v1/callback`（`= ${API_EXTERNAL_URL}/callback`）。
-  Authorized JavaScript origins 不需要（implicit flow 由 GoTrue 302 導回）。過渡期可保留舊的 tcweekly callback，切換完成後刪除。
-- Cloudflare：`librarypj` A 記錄 → VM（橘雲）、SSL 模式 **Flexible**（對應預設純 HTTP Caddyfile；要升級見 §7）。`tcweekly` 若仍保留同樣指向 VM。
+- Google Cloud Console → OAuth client → Authorized redirect URIs：`https://tcweekly.tzuchi-org.tw/auth/v1/callback`（`= ${API_EXTERNAL_URL}/callback`）。
+  Authorized JavaScript origins 不需要（implicit flow 由 GoTrue 302 導回）。舊的 librarypj callback 可刪除。
+- Cloudflare：`tcweekly` A 記錄 → VM（橘雲）、SSL 模式 **Full**（非 strict、非 Flexible；對應 Caddy 自簽憑證，升級 Full (strict) 見 §7）。
   **不再需要 WebSockets**（進度改 SSE，一般 HTTP 長連線）；不要對 `/worker/events/*` 開 Rocket Loader、快取規則或 Response Buffering。
 
-### 2.6 Smoke test（從外部）
+### 2.6 Smoke test（從外部，經 Cloudflare）
+
+DNS 生效後從外部（非 VM）執行；Caddy 只收 Cloudflare IP，不能用 VM IP / HTTP 直連，VM 上 `curl --resolve ...127.0.0.1` 也會被 abort。
 
 ```bash
-D=https://librarypj.tzuchi-org.tw
+D=https://tcweekly.tzuchi-org.tw
 code() { curl -s -o /dev/null -w "%{http_code}  $*\n" "$@"; }
 ```
 
@@ -234,7 +240,7 @@ code $D/pg/ ; code $D/functions/v1/ ; code $D/graphql/v1
 code --path-as-is "$D/x/%2e%2e/pg"                               # 400
 code $D/worker/books ; code $D/worker/drive/status ; code $D/worker/me    # 401（未帶 Bearer）
 code $D/worker/events/import/1                                          # 401
-nc -zv -w3 <VM IP> 8000 ; nc -zv -w3 <VM IP> 5432 ; nc -zv -w3 <VM IP> 6543   # 連不上
+nc -zv -w3 <VM IP> 80 ; nc -zv -w3 <VM IP> 8000 ; nc -zv -w3 <VM IP> 5432 ; nc -zv -w3 <VM IP> 6543   # 連不上（443 若限 Cloudflare IP 段，直連也應不通）
 ```
 
 **應成功**：
@@ -255,29 +261,16 @@ curl -sN -H "Authorization: Bearer <access_token>" $D/worker/events/import/<期�
 試聽/生成語音、電子書列表與分類計數、上傳一本書（進度）、`/books/r/<uuid>` 翻頁（PDF 206）、dashboard「開啟 PDF」（Chrome 能顯示）、
 系統日誌、刪除一期週報後 Storage 檔案確實消失、`/push` 推播。DevTools Network 應**沒有**任何 `/rest/v1`、`/realtime/v1`、`/storage/v1/object/(list|sign)` 請求。
 
-### 2.7 librarypj 為主網域、tcweekly 為過渡別名
+### 2.7 網域與連線限制
 
-Caddyfile 同時接 `librarypj`、`tcweekly` 與 `:80`（IP 直連），同一套程式；差別只在**產生的 URL** 與 **OAuth 導回**。
-從 tcweekly 時期的部署切過來（或新部署照 2.2 / 2.4 直接用 librarypj）：
-
-1. DNS：Cloudflare 加 `librarypj` A 記錄 → VM（橘雲，SSL Flexible）。`curl -sI http://librarypj.tzuchi-org.tw/` 確認到 Caddy。
-2. Google Cloud Console → OAuth client 加 redirect URI `https://librarypj.tzuchi-org.tw/auth/v1/callback`（舊 tcweekly 的先留著）。
-3. `supabase-docker/.env`：
-   ```dotenv
-   SUPABASE_PUBLIC_URL=https://librarypj.tzuchi-org.tw
-   API_EXTERNAL_URL=https://librarypj.tzuchi-org.tw/auth/v1
-   SITE_URL=https://librarypj.tzuchi-org.tw
-   ADDITIONAL_REDIRECT_URLS=https://librarypj.tzuchi-org.tw,https://tcweekly.tzuchi-org.tw
-   ```
-   `cd supabase-docker && docker compose up -d`（auth 會重建），然後重跑 2.2 的內網化驗證三行。
-4. 根 `.env`：`SUPABASE_PUBLIC_URL=https://librarypj.tzuchi-org.tw`，`ALLOWED_ORIGINS` 含 librarypj → `docker compose up -d --build`、`docker compose restart caddy`。
-5. 2.6 smoke test 用 `D=https://librarypj.tzuchi-org.tw` 全跑一次。
-6. 外部消費者：tzuchi-weekly 的 `API_BASE_URL` 與 CSP 改 librarypj；**EDM 改用 `GET https://librarypj.tzuchi-org.tw/api/v1/weekly/latest/edm`**（公開、不需 key、扁平 JSON），
-   舊的 `/rest/v1/rpc/get_latest_weekly_for_edm` + anon key 已不再對外。
-7. 確認一段時間沒有 tcweekly 流量後：Google Console 刪 tcweekly callback、`ADDITIONAL_REDIRECT_URLS` 移除 tcweekly、Caddyfile 拿掉 `http://tcweekly…`（可選）。
-
-注意：DB 內存的是相對路徑，API 用 `SUPABASE_PUBLIC_URL` 組絕對 URL，所以切換後 `/api/v1` 回傳的 URL 立即變成 librarypj；
-文稿 `content` 內嵌的圖片若是絕對 tcweekly URL，只要 tcweekly 別名仍存在就能載入。
+- 唯一對外網域 `https://tcweekly.tzuchi-org.tw`；`librarypj.tzuchi-org.tw` 不再由本部署使用。
+- Caddy 只聽 443（HTTPS）。80 不發佈、也不轉址（全域 `auto_https disable_redirects`）；其他 Host 或直接用 IP 連，TLS 握手失敗。
+- TLS 為 Caddy 自簽憑證（`tls internal`），Cloudflare 橘雲 + SSL 模式 **Full**。
+- 只接受 Cloudflare IP 段的連線（`ORIGIN_ALLOW`，預設即 CF IP 段，其他 abort）。本機整套測試見 §1.3。
+- 在 VM 上做檢查：`docker exec library-caddy wget -qO- http://worker:3001/health`（容器內部直連 worker），或暫時在根 `.env` 設 `ORIGIN_ALLOW=` 放寬並 `docker compose up -d`，測完務必還原。
+- 外部消費者：tzuchi-weekly 的 `API_BASE_URL` 與 CSP 必須由 `https://librarypj.tzuchi-org.tw` 改為 `https://tcweekly.tzuchi-org.tw`；
+  **EDM 改用 `GET https://tcweekly.tzuchi-org.tw/api/v1/weekly/latest/edm`**（公開、不需 key、扁平 JSON），舊的 `/rest/v1/rpc/get_latest_weekly_for_edm` + anon key 已不再對外。
+- DB 內存相對路徑，API 用 `SUPABASE_PUBLIC_URL` 組絕對 URL；文稿 `content` 若內嵌舊 librarypj 絕對 URL 的圖片，需另行處理（本部署不再提供該網域）。
 
 ---
 
@@ -348,17 +341,13 @@ PostgreSQL 大版本升級（例如 17 → 18）不能只換 image，依 upstrea
 
 - 不需要 WebSockets（進度改 worker SSE，每 15s ping，`Cache-Control: no-cache, no-transform`）；不要對 `/worker/events/*` 套用快取、Rocket Loader 或 Response Buffering。
 - 免費方案限制：**上傳 100MB**、**回應 100 秒**。大 PDF 上傳或長同步請求會被 Cloudflare 切斷（worker 端 timeout 是 300s，但 CF 先到）。
-- **SSL 模式與 Caddyfile TLS block 必須同步切換**：預設 Flexible + 純 HTTP（瀏覽器 ↔ Cloudflare 是 HTTPS，Cloudflare ↔ VM 是 HTTP）。兩種升級方案（與 `deploy/Caddyfile` 末尾註解一致）：
-  - **方案 A：Let's Encrypt（DNS 灰雲直連 VM）**
-    1. GCE firewall 對全網開 80/443（ACME HTTP-01 驗證需要；此時 Cloudflare IP 限制失效，`trusted_proxies` 也不再有作用）
-    2. Caddyfile：取消全域 `email` 註解、從 `http://…` 區塊移除 `librarypj`、取消「方案 A」區塊註解
-    3. Cloudflare 把 `librarypj` 改灰雲 → `docker compose restart caddy`，`docker logs library-caddy` 確認取得憑證
-  - **方案 B：Cloudflare Origin Certificate（橘雲 + Full (strict)）**
-    1. Cloudflare → SSL/TLS → Origin Server 建立憑證，存成 `deploy/certs/origin.pem`、`origin.key`（已被 .gitignore，`chmod 600`）
-    2. GCE firewall 開 443（限 Cloudflare IP 段）
-    3. 取消 Caddyfile「方案 B」區塊註解 → `docker compose restart caddy`
-    4. 最後才把 Cloudflare SSL 模式切 Full (strict)（順序反了會全站 525/526）
-- Caddy 只在來源屬 Cloudflare IP 段時採信 `Cf-Connecting-Ip`；Cloudflare 公布的 IP 段更新時要同步 `deploy/Caddyfile` 的 `trusted_proxies`。
+- **TLS**：Caddy 自簽憑證（`tls internal`），Cloudflare SSL 模式 **Full**（加密但不驗證憑證）。Caddy 只聽 443，不需開 80。
+- **升級 Full (strict)**（Cloudflare Origin Certificate）：
+  1. Cloudflare → SSL/TLS → Origin Server 建立憑證，存成 `deploy/certs/origin.pem`、`origin.key`（已被 .gitignore，`chmod 600`）
+  2. Caddyfile 把 `tls internal` 換成 `tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key`（見 Caddyfile 註解）→ `docker compose restart caddy`
+  3. 最後才把 Cloudflare SSL 模式切 Full (strict)（順序反了會全站 525/526）
+- GCE firewall 只需 443（理想上限 Cloudflare IP 段）與 22。
+- Caddy 只接受 Cloudflare IP 段（`ORIGIN_ALLOW`）並只在此時採信 `Cf-Connecting-Ip`；Cloudflare 公布的 IP 段更新時要同步 `deploy/Caddyfile` 的 `trusted_proxies` 與 `ORIGIN_ALLOW` 預設值。
 
 ## 8. 已知取捨
 
@@ -367,7 +356,7 @@ PostgreSQL 大版本升級（例如 17 → 18）不能只換 image，依 upstrea
 - 舊版「public broadcast channel 可被持 anon key 者竊聽/廣播」的風險已消失：`/realtime` 不對外，進度改由 worker SSE（需 Bearer + `allowed_users`）。
   CLI 匯入（`npm run import`）仍在**內網**用 Realtime broadcast，由 server 行程訂閱後轉成 SSE。
 - SSE 連線只在建立時驗 token，但每條連線最長存活 `min(30 分鐘, token 到期)`，到期由 worker 結束、dashboard 自動重連並重驗（停用帳號最晚 30 分鐘內斷線）；每位使用者同時最多 50 條，超過回 429。
-- dashboard 每個訂閱各開一條 SSE（不像舊 Realtime 共用一條 WebSocket）。經純 HTTP/1.1 入口（`http://librarypj…`、`:80`）時瀏覽器每 host 最多 6 條連線，同時處理 6 篇以上語音會卡住其他請求；正式環境請走 HTTPS（HTTP/2，Cloudflare 橘雲或 Caddy 自動憑證）。
+- dashboard 每個訂閱各開一條 SSE（不像舊 Realtime 共用一條 WebSocket）。因一律經 Cloudflare HTTPS（HTTP/2），不受 HTTP/1.1 每 host 6 條連線限制。
 - 對外仍開放的 GoTrue 端點（`authorize`、`callback`、`token` refresh/pkce、`user` GET、`logout`）都是登入必需；`/auth/v1/signup`、`otp`、`recover`、`verify`、
   `token?grant_type=password|id_token`、admin 等一律 404。另外仍建議 `ENABLE_EMAIL_SIGNUP=false`、`ENABLE_PHONE_SIGNUP=false`、`ENABLE_ANONYMOUS_USERS=false` 作為第二道防線。
   Caddy 以清理後的路徑比對（`/auth/v1//user` 視同 `/auth/v1/user`，上游仍是同一端點）。

@@ -7,8 +7,8 @@
 		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
 		client_ip_headers Cf-Connecting-Ip
 	}
-	# 方案 A（Let's Encrypt）時取消註解：
-	# email admin@tzuchi-org.tw
+	# 只服務 HTTPS 站台，不在 :80 建 http→https 轉址（對外只開 443）
+	auto_https disable_redirects
 }
 
 (upstream_headers) {
@@ -109,21 +109,19 @@
 	}
 }
 
-# 預設：純 HTTP（Cloudflare 橘雲 + SSL 模式 Flexible）。librarypj 為正式主網域；tcweekly 與 :80 catch-all（VM IP / localhost 測試）保留。
-http://librarypj.tzuchi-org.tw, http://tcweekly.tzuchi-org.tw, :80 {
+# 唯一站台：只接受 https://tcweekly.tzuchi-org.tw（Cloudflare 橘雲 + SSL 模式 Full）。
+# - 只聽 443；不聽 80（全域 auto_https disable_redirects，且沒有 http 站台）。
+# - 其他 Host / 直接用 IP 連：沒有對應憑證，TLS 握手失敗。
+# - 只接受 Cloudflare 回源 IP 的連線（ORIGIN_ALLOW，預設 CF IP 段），其他直接斷線。
+# - tls internal：Caddy 自簽憑證（Cloudflare Full 會加密但不驗證）。改 Full (strict) 時把它換成
+#   `tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key`（Cloudflare Origin Certificate，放 deploy/certs/，已 .gitignore）。
+# 本機整套測試：根 .env 設 SITE_ADDRESS=localhost、ORIGIN_ALLOW=private_ranges，開 https://localhost:<HTTPS_PORT>。
+{$SITE_ADDRESS:tcweekly.tzuchi-org.tw} {
+	tls internal
+	@not_origin not remote_ip {$ORIGIN_ALLOW:173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32}
+	# 必須包在 route 裡並寫在 import 之前：abort 的預設指令順序排在 route 之後，否則會被 library 的 route 先處理掉
+	route {
+		abort @not_origin
+	}
 	import library
 }
-
-# ── TLS 方案 A：Let's Encrypt 自動憑證（DNS 灰雲直連 VM；GCE firewall 需對全網開 80/443 供 ACME）
-#    1) 取消上方全域 email 註解  2) 從上面 http:// 區塊移除 librarypj（Caddy 會自動做 http→https 轉址）
-#    3) 取消下面註解  4) docker compose restart caddy
-# librarypj.tzuchi-org.tw {
-# 	import library
-# }
-
-# ── TLS 方案 B：Cloudflare Origin Certificate（橘雲 + SSL 模式 Full (strict)）
-#    放 deploy/certs/origin.pem、origin.key（已 .gitignore），GCE firewall 開 443（限 CF IP 段），取消註解後再把 CF 切 Full (strict)
-# https://librarypj.tzuchi-org.tw, https://tcweekly.tzuchi-org.tw {
-# 	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
-# 	import library
-# }
