@@ -26,7 +26,21 @@ Full spec: `docs/superpowers/specs/2026-07-03-external-pdf-reader-design.md`.
 ## 路由授權與 Supabase 連線
 
 - 對外經 library Caddy（`deploy/Caddyfile`）：`/worker/*` 去前綴後進來，`/api/v1*`、`/books/r*` 原樣進來。Caddy **不做任何授權**（以前 Kong 的 key-auth 已移除）。
-- 非公開路由一律加 `preHandler: [requireAuth]`（Bearer Supabase access token + `allowed_users.is_active`）。刻意公開的只有 `/health`、`/api/v1/*`（各自設定）、`/books/r/*`。
+- 非公開路由一律加 `preHandler: [requireAuth]`（Bearer Supabase access token + `allowed_users.is_active`）。刻意公開的只有 `/health`、`/api/v1/*`（各自設定）、`/books/r/*`、`/storage/v1/object/public/{weekly|books}/*`（公開檔案代理）。
 - `trustProxy: true`：只有 Caddy 會連進來，`request.ip` 即真實 client IP（rate-limit 以它為 key）。
 - `SUPABASE_URL`：Docker 內 `http://api-gw:8000`（upstream Envoy），本機 `npm run dev` 用 `http://localhost:8000`。回傳給外部的 URL 一律用 `SUPABASE_PUBLIC_URL`。
 - Worker 用 service key，不受 RLS 影響；schema 變更改 `../db/schema/*.sql`。
+
+## Supabase 不對外：dashboard 資料、進度事件、公開檔案都走 worker
+
+Caddy 對外只放 GoTrue 的 Google 登入端點；`/rest`、`/realtime`、`/storage` 不對外。worker 以 service key 存取，
+所以**每個 dashboard 端點都必須掛 `requireAuth`**（`tests/routes/authz.test.ts` 會逐一驗 401/403，新增端點請加進清單）。
+
+- 資料端點：`GET /me`（routes/session.ts）、`/weekly`（list、`next-number`、`:id` GET/PATCH/DELETE）、`/articles`（list、`counts`、`:id` GET/PATCH）、
+  `/categories`、`/books`（分頁 `{success,books,total}`、`counts`、DELETE 補 audit）、`/logs`（list、`stats?today_start=`、`action-counts`）。
+  查詢照抄原 dashboard 的 supabase-js 鏈；寫入補 `audit_logs`（`update`/`delete`，`user_email` = 登入者）。計數用分頁或 head count，避免 PostgREST max-rows 截斷。
+- 進度事件：`services/event-hub.ts` + `GET /events/:kind/:key`（SSE，routes/events.ts）。kind = `import|audio`（正整數）/`book-upload|image-replace`（UUID）。
+  server 行程啟動時 `enableLocalDelivery()`：`broadcast*Progress` 與 session-streamer 改在行程內派送；CLI（`npm run import`）沒呼叫，仍送 Supabase Realtime，
+  由 hub 的 ingress（獨立 supabase client）在有 SSE 訂閱者時接進來。**不要在會被 CLI 載入的模組 import `server.ts`**（會啟動 server 並切成 local 模式）。
+- 公開檔案：`GET|HEAD /storage/v1/object/public/:bucket/*`（routes/storage-proxy.ts，純函式在 services/storage-proxy.ts）。只限 `weekly`/`books`、
+  路徑穿越 400、Range/條件請求轉送、串流不 buffer、只有 books bucket 的 PDF 不帶 CSP（其他 sandbox CSP）、不受全域 rate-limit。上游 = `SUPABASE_URL`。

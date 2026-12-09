@@ -1,9 +1,8 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, state, query } from 'lit/decorators.js';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { BookCategory } from '../../services/books.js';
 import { getBookCategories, getCategoryDisplayName } from '../../services/books.js';
-import { subscribeToBookUploadProgress, unsubscribeFromBookUploadProgress } from '../../services/realtime.js';
+import { subscribeToBookUploadProgress, unsubscribeFromBookUploadProgress, type EventSubscription } from '../../services/realtime.js';
 import { toastStore } from '../../stores/toast-store.js';
 import { authStore } from '../../stores/auth-store.js';
 import '../ui/tc-dialog.js';
@@ -322,7 +321,7 @@ export class TcBookUploadDialog extends LitElement {
   @query('#file-input') private fileInput!: HTMLInputElement;
   @query('#cover-input') private coverInput!: HTMLInputElement;
 
-  private uploadChannel: RealtimeChannel | null = null;
+  private uploadChannel: EventSubscription | null = null;
 
   async connectedCallback(): Promise<void> {
     super.connectedCallback();

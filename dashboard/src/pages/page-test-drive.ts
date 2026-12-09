@@ -1,6 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import '../components/layout/tc-app-shell.js';
+import { fetchWorkerRaw } from '../services/worker.js';
 import '../components/ui/tc-button.js';
 import '../components/ui/tc-input.js';
 
@@ -115,9 +116,9 @@ export class PageTestDrive extends LitElement {
     this.result = null;
 
     try {
-      const resp = await fetch('/worker/test-drive', {
+      // fetchWorkerRaw 會帶 Bearer token（/test-drive 需 requireAuth）
+      const resp = await fetchWorkerRaw('/test-drive', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           folder_url: this.folderUrl,
         }),

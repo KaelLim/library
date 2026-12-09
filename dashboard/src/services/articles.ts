@@ -1,5 +1,5 @@
-import { supabase } from './supabase.js';
 import type { Article, Category, Platform } from '../types/index.js';
+import { fetchWorker, fetchWorkerOrNull } from './worker.js';
 
 export interface ArticleWithCategory extends Article {
   category: Category;
@@ -10,101 +10,72 @@ export async function getArticles(
   platform?: Platform,
   categoryId?: number
 ): Promise<ArticleWithCategory[]> {
-  let query = supabase
-    .from('articles')
-    .select('*, category(*)')
-    .eq('weekly_id', weeklyId)
-    .order('category_id', { ascending: true })
-    .order('id', { ascending: true });
-
+  const params = new URLSearchParams({ weekly_id: String(weeklyId) });
   if (platform) {
-    query = query.eq('platform', platform);
+    params.set('platform', platform);
   }
-
   if (categoryId) {
-    query = query.eq('category_id', categoryId);
+    params.set('category_id', String(categoryId));
   }
 
-  const { data, error } = await query;
-
-  if (error) {
+  try {
+    return await fetchWorker<ArticleWithCategory[]>(`/articles?${params}`);
+  } catch (error) {
     console.error('Error fetching articles:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  return (data || []) as ArticleWithCategory[];
 }
 
 export async function getArticle(id: number): Promise<ArticleWithCategory | null> {
-  const { data, error } = await supabase
-    .from('articles')
-    .select('*, category(*)')
-    .eq('id', id)
-    .single();
-
-  if (error) {
-    if (error.code === 'PGRST116') {
-      return null;
-    }
+  try {
+    return await fetchWorkerOrNull<ArticleWithCategory>(`/articles/${id}`);
+  } catch (error) {
     console.error('Error fetching article:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  return data as ArticleWithCategory;
 }
 
 export async function updateArticle(
   id: number,
   updates: { title?: string; content?: string }
 ): Promise<Article> {
-  const { data, error } = await supabase
-    .from('articles')
-    .update(updates)
-    .eq('id', id)
-    .select()
-    .single();
-
-  if (error) {
+  try {
+    return await fetchWorker<Article>(`/articles/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    });
+  } catch (error) {
     console.error('Error updating article:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  return data;
 }
 
 export async function getCategories(): Promise<Category[]> {
-  const { data, error } = await supabase
-    .from('category')
-    .select('*')
-    .order('sort_order', { ascending: true });
-
-  if (error) {
+  try {
+    return await fetchWorker<Category[]>('/categories');
+  } catch (error) {
     console.error('Error fetching categories:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  return data || [];
 }
 
 export async function getArticleCountsByCategory(
   weeklyId: number,
   platform: Platform
 ): Promise<Map<number, number>> {
-  const { data, error } = await supabase
-    .from('articles')
-    .select('category_id')
-    .eq('weekly_id', weeklyId)
-    .eq('platform', platform);
+  const params = new URLSearchParams({ weekly_id: String(weeklyId), platform });
 
-  if (error) {
+  let data: Record<string, number>;
+  try {
+    data = await fetchWorker<Record<string, number>>(`/articles/counts?${params}`);
+  } catch (error) {
     console.error('Error fetching article counts:', error);
-    throw new Error(error.message);
+    throw error;
   }
 
   const counts = new Map<number, number>();
-  for (const item of data || []) {
-    const current = counts.get(item.category_id) || 0;
-    counts.set(item.category_id, current + 1);
+  for (const [categoryId, count] of Object.entries(data || {})) {
+    counts.set(Number(categoryId), count);
   }
 
   return counts;

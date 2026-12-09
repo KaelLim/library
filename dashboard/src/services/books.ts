@@ -1,5 +1,4 @@
-import { supabase } from './supabase.js';
-import { authStore } from '../stores/auth-store.js';
+import { fetchWorker, fetchWorkerRaw } from './worker.js';
 
 export interface BookCategory {
   id: number;
@@ -56,13 +55,10 @@ export function getCategoryDisplayName(
  * 取得書籍分類列表
  */
 export async function getBookCategories(): Promise<BookCategory[]> {
-  const { data, error } = await supabase
-    .from('books_category')
-    .select('*')
-    .order('sort_order');
-
-  if (error) throw error;
-  return data || [];
+  const result = await fetchWorker<{ success: boolean; categories: BookCategory[] }>(
+    '/books/categories'
+  );
+  return result.categories || [];
 }
 
 export interface BookListOptions {
@@ -82,88 +78,39 @@ export interface BookListResult {
 export async function getBookList(opts: BookListOptions = {}): Promise<BookListResult> {
   const { categoryId, offset = 0, limit = 24 } = opts;
 
-  let query = supabase
-    .from('books')
-    .select(
-      `
-      *,
-      category:books_category(*)
-    `,
-      { count: 'exact' }
-    )
-    .order('publish_date', { ascending: false });
-
+  const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
   if (categoryId) {
-    query = query.eq('category_id', categoryId);
+    params.set('category_id', String(categoryId));
   }
 
-  query = query.range(offset, offset + limit - 1);
-
-  const { data, error, count } = await query;
-
-  if (error) throw error;
-  return { books: data || [], total: count ?? 0 };
+  const result = await fetchWorker<{ success: boolean; books: BookWithCategory[]; total: number }>(
+    `/books?${params}`
+  );
+  return { books: result.books || [], total: result.total ?? 0 };
 }
 
 /**
  * 取得各分類 + 全部的書籍筆數（分頁 UI 的 tab count 用）
+ * worker 會對每個分類都給 key（0 也給）；categories 參數保留以維持簽名，
+ * 並用來補齊 worker 未回傳的分類（避免 undefined）。
  */
 export async function getBookCategoryCounts(
   categories: BookCategory[]
 ): Promise<Record<string, number>> {
-  const countQueries = [
-    supabase.from('books').select('id', { count: 'exact', head: true }),
-    ...categories.map((cat) =>
-      supabase
-        .from('books')
-        .select('id', { count: 'exact', head: true })
-        .eq('category_id', cat.id)
-    ),
-  ];
-
-  const results = await Promise.all(countQueries);
-
-  const counts: Record<string, number> = {};
-  counts.all = results[0].count ?? 0;
-  categories.forEach((cat, i) => {
-    counts[cat.id] = results[i + 1].count ?? 0;
-  });
-  return counts;
-}
-
-/**
- * 取得單一書籍詳情
- */
-export async function getBook(id: number): Promise<BookWithCategory | null> {
-  const { data, error } = await supabase
-    .from('books')
-    .select(`
-      *,
-      category:books_category(*)
-    `)
-    .eq('id', id)
-    .single();
-
-  if (error) {
-    if (error.code === 'PGRST116') return null;
-    throw error;
+  const result = await fetchWorker<Record<string, number>>('/books/counts');
+  const counts: Record<string, number> = { all: result.all ?? 0 };
+  for (const cat of categories) {
+    counts[cat.id] = result[String(cat.id)] ?? 0;
   }
-  return data;
+  return counts;
 }
 
 /**
  * 更新書籍（透過 Worker API）
  */
 export async function updateBook(id: number, updates: Partial<Omit<Book, 'id' | 'created_at' | 'updated_at'>>): Promise<Book> {
-  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
-  const token = authStore.session?.access_token || '';
-  const response = await fetch(`/worker/books/${id}`, {
+  const response = await fetchWorkerRaw(`/books/${id}`, {
     method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      'apikey': anonKey,
-      'Authorization': `Bearer ${token}`,
-    },
     body: JSON.stringify(updates),
   });
 
@@ -183,17 +130,11 @@ export async function uploadBookCover(
   id: number,
   file: File
 ): Promise<{ thumbnail_url: string; book: Book }> {
-  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
-  const token = authStore.session?.access_token || '';
   const formData = new FormData();
   formData.append('cover_file', file);
 
-  const response = await fetch(`/worker/books/${id}/cover`, {
+  const response = await fetchWorkerRaw(`/books/${id}/cover`, {
     method: 'POST',
-    headers: {
-      apikey: anonKey,
-      Authorization: `Bearer ${token}`,
-    },
     body: formData,
   });
 
@@ -218,8 +159,6 @@ export async function replaceBookPdf(
     userEmail?: string;
   } = {}
 ): Promise<{ task_id: string; book_id: number }> {
-  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
-  const token = authStore.session?.access_token || '';
   const formData = new FormData();
 
   // Text fields BEFORE file (見 @fastify/multipart 順序需求)
@@ -228,12 +167,8 @@ export async function replaceBookPdf(
   if (opts.coverFile) formData.append('cover_file', opts.coverFile);
   formData.append('pdf_file', pdfFile);
 
-  const response = await fetch(`/worker/books/${id}/pdf`, {
+  const response = await fetchWorkerRaw(`/books/${id}/pdf`, {
     method: 'POST',
-    headers: {
-      apikey: anonKey,
-      Authorization: `Bearer ${token}`,
-    },
     body: formData,
   });
 
@@ -249,10 +184,5 @@ export async function replaceBookPdf(
  * 刪除書籍
  */
 export async function deleteBook(id: number): Promise<void> {
-  const { error } = await supabase
-    .from('books')
-    .delete()
-    .eq('id', id);
-
-  if (error) throw error;
+  await fetchWorker<{ success: boolean; message: string }>(`/books/${id}`, { method: 'DELETE' });
 }

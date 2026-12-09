@@ -5,10 +5,10 @@ import type { Weekly, Article, Category, Platform } from '../types/index.js';
 import { getWeekly, updateWeeklyStatus, replaceWeeklyImages } from '../services/weekly.js';
 import {
   subscribeToImageReplaceProgress,
+  type EventSubscription,
   unsubscribeFromImageReplaceProgress,
   type ImageReplaceProgressUpdate,
 } from '../services/realtime.js';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
   getArticles,
   getCategories,
@@ -345,7 +345,7 @@ export class PageWeeklyDetail extends LitElement {
   @state()
   private replacing = false;
 
-  private replaceChannel: RealtimeChannel | null = null;
+  private replaceChannel: EventSubscription | null = null;
 
 
   disconnectedCallback(): void {
@@ -859,7 +859,11 @@ export class PageWeeklyDetail extends LitElement {
   private async handleArticleAudio(e: CustomEvent): Promise<void> {
     const article = e.detail.article as Article;
     try {
-      audioStore.start(article.id, article.title);
+      // audio 事件不 replay：先等 SSE 訂閱就緒（最多 3 秒）再觸發生成，避免漏掉早期進度
+      await Promise.race([
+        audioStore.start(article.id, article.title),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
       await generateArticleAudio(article.id);
     } catch (err) {
       toastStore.error(err instanceof Error ? err.message : '語音生成失敗');

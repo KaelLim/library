@@ -19,11 +19,20 @@ import { apiV1Routes } from './routes/api-v1.js';
 import { articleRoutes } from './routes/articles.js';
 import { bookRoutes } from './routes/books.js';
 import { weeklyRoutes } from './routes/weekly.js';
+import { logRoutes } from './routes/logs.js';
+import { sessionRoutes } from './routes/session.js';
+import { eventRoutes } from './routes/events.js';
+import { storageProxyRoutes } from './routes/storage-proxy.js';
+import { enableLocalDelivery } from './services/event-hub.js';
 import { requireAuth } from './middleware/auth.js';
 import { validatePdfUrl, parseAllowedHosts } from './services/pdf-url-validator.js';
 
 // Initialize Supabase
 initSupabase();
+
+// 進度事件改在本行程派送（SSE /events/:kind/:key），不再送 Supabase Realtime；
+// 外部 producer（CLI 匯入）仍經 Realtime，由 event hub 的 ingress 在有訂閱者時接進來。
+enableLocalDelivery();
 
 const fastify = Fastify({
   logger: true,
@@ -296,8 +305,20 @@ await fastify.register(articleRoutes);
 // Book routes (CRUD, thumbnails)
 await fastify.register(bookRoutes, { prefix: '/books' });
 
-// Weekly routes (replace-images, etc.)
+// Weekly routes (list/detail/status/delete, replace-images)
 await fastify.register(weeklyRoutes, { prefix: '/weekly' });
+
+// System logs（audit_logs 讀取）
+await fastify.register(logRoutes, { prefix: '/logs' });
+
+// GET /me（allowed_users 判定）
+await fastify.register(sessionRoutes);
+
+// SSE 進度事件（取代 Supabase Realtime）
+await fastify.register(eventRoutes);
+
+// 公開 Storage 物件代理（/storage/v1/object/public/{weekly|books}/*；Supabase Storage 不對外）
+await fastify.register(storageProxyRoutes);
 
 // Health check
 fastify.get('/health', async () => {
@@ -433,7 +454,9 @@ fastify.post<{
     },
   },
 }, async (request, reply) => {
-  const { doc_url, weekly_id, user_email, drive_folder_url } = request.body;
+  const { doc_url, weekly_id, drive_folder_url } = request.body;
+  // audit 身分只信任已驗證的登入者（body 的 user_email 保留於 schema 以相容舊 client，但忽略）
+  const user_email = ((request as any).user?.email as string | undefined) ?? undefined;
 
   const saConfigured = isServiceAccountConfigured();
   console.log(`[Import] weekly_id=${weekly_id}, drive_folder_url=YES, sa=${saConfigured ? 'YES' : 'NO'}`);

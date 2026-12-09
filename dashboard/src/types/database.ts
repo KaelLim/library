@@ -7,6 +7,7 @@ export interface Weekly {
   drive_folder_url: string | null;
   import_step: string | null;
   import_progress: string | null;
+  import_error?: string | null;
   created_at: string;
   updated_at: string;
 }

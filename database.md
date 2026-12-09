@@ -9,10 +9,10 @@
 - `books_category`：`name_en`；`slug='public'` 的分類會曝光在 `/api/v1/public/books/*`；固定 seed id 1–11
 - `books`：`book_id uuid`（= `/books/r/<book_id>`）、`copyright` check；**沒有** `book_url`、`cover_image`
 - `push_subscriptions`（`token` unique、`active`）：FCM 訂閱，由 worker 以 service key 管理
-- 函式：`is_allowed_user()`、`increment_book_hits(book_id bigint)`（僅 service_role）、`get_latest_weekly_for_edm()`（anon 可呼叫，EDM 用）、`archive_old_audit_logs()`（僅 service_role）
+- 函式：`is_allowed_user()`、`increment_book_hits(book_id bigint)`（僅 service_role）、`get_latest_weekly_for_edm()`（anon 有 EXECUTE 權限，但 `/rest/v1` 已不對外 → **僅內部**；EDM 改用 worker `GET /api/v1/weekly/latest/edm`）、`archive_old_audit_logs()`（僅 service_role）
 - Storage：public buckets `weekly`、`books`（`04_storage.sql`）
 
-**授權模型（RLS）**：所有 public 表啟用 RLS。anon 對表零存取；authenticated 讀寫皆需 `public.is_allowed_user()`（JWT email 在 `allowed_users` 且 `is_active`），`category`/`audit_logs` 僅可讀，`allowed_users` 只看得到自己；service_role（worker）完整存取。`storage.objects` 在 `weekly`/`books` 兩 bucket 同樣需 `is_allowed_user()`（公開讀取走 public bucket URL）。詳見 `db/README.md`。
+**授權模型（RLS）**：所有 public 表啟用 RLS。anon 對表零存取；authenticated 讀寫皆需 `public.is_allowed_user()`（JWT email 在 `allowed_users` 且 `is_active`），`category`/`audit_logs` 僅可讀，`allowed_users` 只看得到自己；service_role（worker）完整存取。`storage.objects` 在 `weekly`/`books` 兩 bucket 同樣需 `is_allowed_user()`（公開讀取走 public bucket URL `/storage/v1/object/public/<bucket>/<path>`，對外由 worker 代理；瀏覽器已無路徑直達 PostgREST/Storage API，RLS 為縱深防禦）。詳見 `db/README.md`。
 
 ```sql
 create table public.weekly (

@@ -4,15 +4,22 @@ import { authStore } from '../stores/auth-store.js';
 const WORKER_URL = import.meta.env.VITE_WORKER_URL || '/worker';
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
-async function fetchWorker<T>(
+/**
+ * 呼叫 worker（`/worker/*`）並回傳原始 Response（不檢查 status）。
+ * 自動帶 apikey 與使用者的 Supabase access token（Bearer）；只有 body 為字串時才設 JSON Content-Type
+ * （DELETE/GET 若帶 application/json 但無 body，Fastify 會回 400）。
+ * 呼叫端在 options.headers 帶的值優先（例如 SSE 重連時用剛 refresh 的 token）。
+ */
+export async function fetchWorkerRaw(
   endpoint: string,
   options: RequestInit = {}
-): Promise<T> {
+): Promise<Response> {
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
     'apikey': SUPABASE_ANON_KEY,
-    ...(options.headers as Record<string, string>),
   };
+  if (typeof options.body === 'string') {
+    headers['Content-Type'] = 'application/json';
+  }
 
   // Attach auth token for authenticated requests
   const token = authStore.session?.access_token;
@@ -20,19 +27,46 @@ async function fetchWorker<T>(
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${WORKER_URL}${endpoint}`, {
+  Object.assign(headers, options.headers as Record<string, string> | undefined);
+
+  return fetch(`${WORKER_URL}${endpoint}`, {
     ...options,
     headers,
   });
+}
+
+/** 非 2xx → 以 worker 回傳的 message（或 status）丟出 Error */
+export async function throwWorkerError(response: Response): Promise<never> {
+  const error: ApiError = await response.json().catch(() => ({
+    error: 'UNKNOWN_ERROR',
+    message: `Request failed with status ${response.status}`,
+  }));
+  throw new Error(error.message || `Request failed with status ${response.status}`);
+}
+
+export async function fetchWorker<T>(
+  endpoint: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const response = await fetchWorkerRaw(endpoint, options);
 
   if (!response.ok) {
-    const error: ApiError = await response.json().catch(() => ({
-      error: 'UNKNOWN_ERROR',
-      message: `Request failed with status ${response.status}`,
-    }));
-    throw new Error(error.message);
+    await throwWorkerError(response);
   }
 
+  return response.json();
+}
+
+/** 同 fetchWorker，但 404 → null（對應 PostgREST `.single()` 的 PGRST116） */
+export async function fetchWorkerOrNull<T>(
+  endpoint: string,
+  options: RequestInit = {}
+): Promise<T | null> {
+  const response = await fetchWorkerRaw(endpoint, options);
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    await throwWorkerError(response);
+  }
   return response.json();
 }
 

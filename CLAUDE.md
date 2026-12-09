@@ -28,18 +28,25 @@ library/
 
 ### 對外路由（Caddy，`deploy/Caddyfile`）
 
-對外唯一入口是 library 的 Caddy（:80/:443，前面是 Cloudflare）。Supabase 只綁 `127.0.0.1`，不直接對外。
+對外唯一入口是 library 的 Caddy（:80/:443，前面是 Cloudflare）。**Supabase 只在內網**：host port 只綁 `127.0.0.1`，
+Caddy 只放行 Google 登入與 session 所需的 GoTrue 端點；資料讀寫、Storage、進度推送全部經 worker（service role + `requireAuth`）。
 
 ```
-/auth/v1/(authorize|callback|token|user|logout|settings)  → api-gw:8000（GoTrue）
-/rest/v1/*                                                → api-gw:8000（PostgREST）
-/realtime/v1/(websocket|api/broadcast)                    → api-gw:8000（Realtime，WS）
-/storage/v1/object/*                                      → api-gw:8000（Storage）
-其他 /auth /rest /realtime /storage /graphql /functions /pg … → 404（admin、Studio 不對外）
-/worker/*            → worker:3001（去掉 /worker 前綴，300s timeout）
+GET  /auth/v1/authorize、/auth/v1/user                       → api-gw:8000（GoTrue）
+GET|POST /auth/v1/callback                                   → api-gw:8000
+POST /auth/v1/token?grant_type=refresh_token|pkce（JSON body，query 必須完全相同）→ api-gw:8000
+POST /auth/v1/logout                                         → api-gw:8000
+GET|HEAD /storage/v1/object/public/(weekly|books)/*          → worker:3001（同路徑，worker 串流代理內部 Storage）
+其他 /auth /rest /realtime /storage /graphql /functions /pg … → 404（PostgREST、Realtime、admin、Studio 皆不對外）
+/worker/*            → worker:3001（去掉 /worker 前綴，300s timeout，flush 即時 → SSE /worker/events/*）
 /api/v1*、/books/r*  → worker:3001（不去前綴）
 /*                   → dashboard:8973
 ```
+
+- Dashboard 只用 supabase-js 的 **auth**（Google OAuth implicit flow + refresh）；`supabase.from/rpc/storage/channel` 一律不可再用（Caddy 會 404），
+  資料改呼叫 worker 端點（`/worker/me`、`/worker/weekly*`、`/worker/articles*`、`/worker/categories`、`/worker/books*`、`/worker/logs*`），見 worker routes
+- 公開檔案 URL 形狀不變（DB、tzuchi-weekly、閱讀器都用 `/storage/v1/object/public/<bucket>/<path>`），由 worker `routes/storage-proxy.ts` 代理：
+  只限 `weekly`/`books`、GET/HEAD、Range/206、串流；只有 books bucket 的 PDF 不帶 CSP（Chrome PDF viewer 才能顯示），其他帶 `sandbox` CSP
 
 - Studio：`ssh -L 8000:127.0.0.1:8000 <vm>` 後開 `http://localhost:8000`（basic auth：`supabase-docker/.env` 的 `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD`）
 - Supabase 內部 gateway 是 upstream 的 Envoy（service `api-gw`），不是 Kong；`supabase-docker/volumes/api/kong.yml` 只是 upstream 選配檔，沒有載入
@@ -86,7 +93,7 @@ docker compose up -d --build                   # worker + dashboard + caddy
 | `supabase.ts` | Database CRUD, file storage, audit logging |
 | `ai-parser.ts` | Claude: markdown → JSON parsing |
 | `ai-rewriter.ts` | Claude: 原稿 → 數位版 + description 生成 |
-| `session-streamer.ts` | Claude 即時串流，廣播到 Supabase Realtime |
+| `session-streamer.ts` | Claude 即時串流，經 `event-hub.ts` 推給 SSE（CLI 行程則廣播到 Supabase Realtime，由 server ingress 接回） |
 | `tts.ts` | TTS 語音生成 (Qwen3-TTS Clone API, SSE 串流) |
 | `image-code.ts` | 解析 Drive 高解析檔名 `{category}-{article}-{image}` 編號，驗證與文稿 base64 圖片一一對應 |
 | `image-matcher.ts` | 依 `x-x-x` 編號下載 Drive 高解析圖，覆寫 Storage 中同 key 的低解析圖（不再用 Claude Vision） |
@@ -122,13 +129,13 @@ docker compose up -d --build                   # worker + dashboard + caddy
 # worker/.env（只給本機 npm run dev；Docker 環境由根 docker-compose.yml 傳入）
 SUPABASE_URL=http://localhost:8000        # upstream Envoy gateway（127.0.0.1）
 SUPABASE_SERVICE_KEY=your-service-role-key
-SUPABASE_PUBLIC_URL=http://localhost:8000
+SUPABASE_PUBLIC_URL=http://localhost:8973      # 經 vite → worker 代理（:8000 直連 Envoy 也可，但 PDF 帶 sandbox CSP）
 GOOGLE_SERVICE_ACCOUNT_FILE=./drive-service-account.json  # Drive 讀取（或 GOOGLE_SERVICE_ACCOUNT_JSON）
 ALLOWED_PDF_HOSTS=tool.tzuchi-org.tw    # /books/r/ext 外部 PDF 白名單
 TTS_API_URL=https://tcm1.tzuchi-org.tw  # TTS/ASR API
 
 # dashboard/.env（只給 npm run dev）
-VITE_SUPABASE_URL=                      # 留空 → 同源（dev 經 vite proxy 轉 :8000，正式經 Caddy）
+VITE_SUPABASE_URL=                      # 留空 → 同源（dev：vite proxy /auth→:8000，/worker /api /storage /books/r→:3001；正式經 Caddy）
 VITE_SUPABASE_ANON_KEY=your-anon-key    # 不要再設 VITE_WORKER_URL（預設 /worker 即正確）
 
 # 根 .env（library stack，見 .env.example）
@@ -138,7 +145,7 @@ ALLOWED_ORIGINS / ALLOWED_PDF_HOSTS / PUBLISH_IP / HTTP_PORT / HTTPS_PORT / SUPA
 # supabase-docker/.env（cp .env.example + sh utils/generate-keys.sh --update-env，再改）
 COMPOSE_FILE=docker-compose.yml:../deploy/supabase.override.yml   # macOS 再加 :../deploy/supabase.override.mac.yml
 SUPABASE_PUBLIC_URL / SITE_URL / ADDITIONAL_REDIRECT_URLS
-API_EXTERNAL_URL=https://tcweekly.tzuchi-org.tw/auth/v1   # 必須含 /auth/v1；Google redirect = ${API_EXTERNAL_URL}/callback
+API_EXTERNAL_URL=https://librarypj.tzuchi-org.tw/auth/v1  # 必須含 /auth/v1；Google redirect = ${API_EXTERNAL_URL}/callback
 GOOGLE_CLIENT_ID / GOOGLE_SECRET
 ```
 
@@ -192,24 +199,29 @@ for await (const msg of query({
 }
 ```
 
-## Supabase Realtime
+## 進度推送（SSE，取代瀏覽器端 Supabase Realtime）
 
-Worker 和 Dashboard 透過 Broadcast 溝通：
+`/realtime` 不對外。Worker 內部以 `services/event-hub.ts` 派送事件，dashboard 用 SSE 訂閱：
+
+```
+GET /worker/events/:kind/:key     （Authorization: Bearer <access_token>；requireAuth）
+kind = import | audio（key 正整數）、book-upload | image-replace（key UUID）；topic = `${kind}:${key}`（與舊 channel 名相同）
+串流：retry → event: ready → (replay) → live；`event` = 原 broadcast event（progress / session_output），`data` = 原 payload；每 15s `: ping`
+重連帶 Last-Event-ID 補送；book-upload / image-replace 無 Last-Event-ID 時重送整個 buffer
+```
 
 ```typescript
-// 訂閱
-supabase.channel(`import:${weeklyId}`)
-  .on('broadcast', { event: 'progress' }, callback)
-  .on('broadcast', { event: 'session_output' }, callback)
-  .subscribe();
-
-// 廣播
-channel.send({ type: 'broadcast', event: 'progress', payload: data });
+// worker 端發送（簽名不變）
+broadcastImportProgress(weeklyId, update)   // → publishEvent(`import:${weeklyId}`, 'progress', update)
+// dashboard 端（services/realtime.ts，fetch + ReadableStream 解析，EventSource 不能帶 header）
+const sub = subscribeToImportProgress(weeklyId, onProgress, onSessionOutput);  // → EventSubscription { close(), ready }
 ```
+
+- server 行程只在行程內派送；CLI（`npm run import`）仍走 Supabase Realtime broadcast，server 以獨立 client 經 api-gw 訂閱接回（內網；node:20 無全域 WebSocket，ingress client 必須帶 `realtime.transport = ws`）
 
 ## Import Pipeline
 
-`ImportStep` 定義在 `worker/src/types/index.ts`；進度經 Realtime 廣播，失敗時 `failedStep` 帶真正失敗的步驟。
+`ImportStep` 定義在 `worker/src/types/index.ts`；進度經 SSE（`/worker/events/import/:id`）推送，失敗時 `failedStep` 帶真正失敗的步驟。
 
 1. `exporting_docs` - Google Docs → markdown
 1.5. `validating_images` - （有 Drive 資料夾時）驗證 Drive 檔名編號與文稿圖片一一對應，不符即中止
@@ -226,14 +238,17 @@ channel.send({ type: 'broadcast', event: 'progress', payload: data });
 ## API URL 處理
 
 - **`SUPABASE_URL`** (`http://api-gw:8000`) — Docker 內部用，Worker 存取 Supabase 服務（本機 dev 為 `http://localhost:8000`）
-- **`SUPABASE_PUBLIC_URL`** — 對外公開 URL（本機 dev `http://localhost:8000`、本機整套 `http://localhost:8080`，正式 `https://tcweekly.tzuchi-org.tw`，之後切 `https://librarypj.tzuchi-org.tw`）
-- API 回傳的 URL（mp3_url、pdf_path、thumbnail_url、reader_url）必須用 `SUPABASE_PUBLIC_URL`，不可用內部 `SUPABASE_URL`
+- **`SUPABASE_PUBLIC_URL`** — 對外公開 URL（正式 `https://librarypj.tzuchi-org.tw`；`tcweekly.tzuchi-org.tw` 為過渡別名；本機整套 `http://localhost:8080`；本機 dev `http://localhost:8973`（vite 把 `/storage` 轉給 worker 代理；`:8000` 直連本機 Envoy 也可，但 PDF 帶 sandbox CSP））
+- API 回傳的 URL（mp3_url、pdf_path、thumbnail_url、reader_url）必須用 `SUPABASE_PUBLIC_URL`，不可用內部 `SUPABASE_URL`；形狀仍是 `/storage/v1/object/public/<bucket>/<path>`，對外由 worker 代理
 - 資料庫存相對路徑，API 層用 `toPublicUrl()` 組裝完整 URL
-- **`/worker/*` 授權**：Caddy 只做去前綴，不檢查 apikey；授權一律由 worker `requireAuth`（Bearer Supabase access token + `allowed_users`）。新增非公開路由務必加 `preHandler: [requireAuth]`；`/health` 公開。Dashboard 用 `fetchWorker()` 會自動帶 Bearer
+- **授權模型**：worker 用 service role（繞過 RLS），所以 **`/worker/*` 的每個非公開路由都必須 `preHandler: [requireAuth]`**（Bearer Supabase access token → `auth.getUser` + `allowed_users.is_active`；role 目前不強制）。
+  Caddy 只做去前綴，不檢查 apikey。公開的只有 `/health`、`/api/v1/*`（push/send、push/logs、POST books 除外）、`/books/r/*`、`/storage/v1/object/public/*`。Dashboard 用 `fetchWorker()` 會自動帶 Bearer
+- RLS（`is_allowed_user()`）仍保留作為縱深防禦，但瀏覽器已無路徑直達 PostgREST
 
 ## Production Deployment Notes
 
-- Supabase 所有 host port 只綁 `127.0.0.1`（`deploy/supabase.override.yml`）；對外唯一入口是 library Caddy（:80/:443，Cloudflare 橘雲）
+- Supabase 所有 host port 只綁 `127.0.0.1`（`deploy/supabase.override.yml`）；對外唯一入口是 library Caddy（:80/:443，Cloudflare 橘雲），只放行 GoTrue 登入白名單
+- 正式主網域 `librarypj.tzuchi-org.tw`（Google redirect URI `https://librarypj.tzuchi-org.tw/auth/v1/callback`）；EDM 只能用 `/api/v1/weekly/latest/edm`（`/rest/v1/rpc/*` 已不對外）
 - `supabase-docker/` 保持 upstream 原樣（`diff -rq` 對 upstream 零差異），客製只放 `deploy/`
 - 完整部署 / 更新 / 備份 / 升級步驟見 `deploy/README.md`；日常更新：
 
@@ -245,8 +260,8 @@ db/apply.sh                           # 若 db/schema 有變更
 ```
 
 ### Dashboard Push Notification 路由
-- Dashboard 的 `sendPushNotification` 使用 `/api/v1/push/send`（公開路由前綴，不走 `/worker/*`）
-- Worker 的 `requireAuth` middleware 驗證 Supabase access token
+- Dashboard 的 `sendPushNotification` 使用 `/api/v1/push/send`、`/api/v1/push/logs`（公開路由前綴，不走 `/worker/*`），一樣帶 Bearer
+- 這兩個端點掛 `requireAuth`（驗 Supabase access token + `allowed_users`），與 `/worker/*` 相同
 
 ## Dashboard Pages
 

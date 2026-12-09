@@ -1,70 +1,27 @@
-import { supabase } from './supabase.js';
 import type { Weekly, WeeklyStatus } from '../types/index.js';
-import { authStore } from '../stores/auth-store.js';
+import { fetchWorker, fetchWorkerOrNull, fetchWorkerRaw } from './worker.js';
 
 export interface WeeklyWithCount extends Weekly {
   article_count?: number;
 }
 
 export async function getWeeklyList(status?: WeeklyStatus): Promise<WeeklyWithCount[]> {
-  let query = supabase
-    .from('weekly')
-    .select('*')
-    .order('week_number', { ascending: false });
-
-  if (status) {
-    query = query.eq('status', status);
-  }
-
-  const { data, error } = await query;
-
-  if (error) {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  try {
+    return await fetchWorker<WeeklyWithCount[]>(`/weekly${qs}`);
+  } catch (error) {
     console.error('Error fetching weekly list:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  // Get article counts for each weekly
-  const weekNumbers = data?.map((w) => w.week_number) || [];
-  if (weekNumbers.length > 0) {
-    const { data: counts, error: countError } = await supabase
-      .from('articles')
-      .select('weekly_id')
-      .in('weekly_id', weekNumbers)
-      .eq('platform', 'docs');
-
-    if (!countError && counts) {
-      const countMap = new Map<number, number>();
-      for (const item of counts) {
-        const current = countMap.get(item.weekly_id) || 0;
-        countMap.set(item.weekly_id, current + 1);
-      }
-
-      return (data || []).map((w) => ({
-        ...w,
-        article_count: countMap.get(w.week_number) || 0,
-      }));
-    }
-  }
-
-  return data || [];
 }
 
 export async function getWeekly(weekNumber: number): Promise<Weekly | null> {
-  const { data, error } = await supabase
-    .from('weekly')
-    .select('*')
-    .eq('week_number', weekNumber)
-    .single();
-
-  if (error) {
-    if (error.code === 'PGRST116') {
-      return null;
-    }
+  try {
+    return await fetchWorkerOrNull<Weekly>(`/weekly/${weekNumber}`);
+  } catch (error) {
     console.error('Error fetching weekly:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  return data;
 }
 
 export async function updateWeeklyStatus(
@@ -72,110 +29,48 @@ export async function updateWeeklyStatus(
   status: WeeklyStatus,
   publishDate?: string
 ): Promise<Weekly> {
-  const updateData: Partial<Weekly> = { status };
+  const body: { status: WeeklyStatus; publish_date?: string } = { status };
   if (publishDate !== undefined) {
-    updateData.publish_date = publishDate;
+    body.publish_date = publishDate;
   }
 
-  const { data, error } = await supabase
-    .from('weekly')
-    .update(updateData)
-    .eq('week_number', weekNumber)
-    .select()
-    .single();
-
-  if (error) {
-    console.error('Error updating weekly status:', error);
-    throw new Error(error.message);
-  }
-
-  return data;
-}
-
-export async function deleteWeekly(weekNumber: number): Promise<void> {
-  // 1. 清理 Storage 檔案
   try {
-    await cleanupWeeklyStorage(weekNumber);
-  } catch (err) {
-    console.warn('Storage cleanup failed (continuing with delete):', err);
-  }
-
-  // 2. 刪除 weekly 記錄（CASCADE 自動刪除 articles）
-  const { error } = await supabase
-    .from('weekly')
-    .delete()
-    .eq('week_number', weekNumber);
-
-  if (error) {
-    console.error('Error deleting weekly:', error);
-    throw new Error(error.message);
+    return await fetchWorker<Weekly>(`/weekly/${weekNumber}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    console.error('Error updating weekly status:', error);
+    throw error;
   }
 }
 
 /**
- * 清理 Storage bucket 中該期週報的所有檔案
- * 路徑結構: weekly/articles/{weekNumber}/images/*, weekly/articles/{weekNumber}/*.md
+ * 刪除週報：worker 會先清 Storage（weekly/articles/{n}/**），再刪 weekly（CASCADE articles）
  */
-async function cleanupWeeklyStorage(weekNumber: number): Promise<void> {
-  const basePath = `articles/${weekNumber}`;
-  const filePaths: string[] = [];
-
-  const { data: entries, error: listError } = await supabase.storage
-    .from('weekly')
-    .list(basePath, { limit: 1000 });
-
-  if (listError || !entries?.length) return;
-
-  for (const entry of entries) {
-    if (entry.id) {
-      // 檔案
-      filePaths.push(`${basePath}/${entry.name}`);
-    } else {
-      // 資料夾（如 images/），遞迴列出內容
-      const { data: subEntries } = await supabase.storage
-        .from('weekly')
-        .list(`${basePath}/${entry.name}`, { limit: 1000 });
-
-      if (subEntries) {
-        for (const sub of subEntries) {
-          if (sub.id) {
-            filePaths.push(`${basePath}/${entry.name}/${sub.name}`);
-          }
-        }
-      }
+export async function deleteWeekly(weekNumber: number): Promise<void> {
+  try {
+    const result = await fetchWorker<{ success: boolean; removed_files: number }>(
+      `/weekly/${weekNumber}`,
+      { method: 'DELETE' }
+    );
+    if (result.removed_files > 0) {
+      console.log(`Cleaned up ${result.removed_files} storage files for weekly ${weekNumber}`);
     }
-  }
-
-  if (filePaths.length > 0) {
-    const { error: removeError } = await supabase.storage
-      .from('weekly')
-      .remove(filePaths);
-
-    if (removeError) {
-      console.warn('Failed to remove storage files:', removeError);
-    } else {
-      console.log(`Cleaned up ${filePaths.length} storage files for weekly ${weekNumber}`);
-    }
+  } catch (error) {
+    console.error('Error deleting weekly:', error);
+    throw error;
   }
 }
 
 export async function getNextWeekNumber(): Promise<number> {
-  const { data, error } = await supabase
-    .from('weekly')
-    .select('week_number')
-    .order('week_number', { ascending: false })
-    .limit(1);
-
-  if (error) {
+  try {
+    const { week_number } = await fetchWorker<{ week_number: number }>('/weekly/next-number');
+    return week_number;
+  } catch (error) {
     console.error('Error getting next week number:', error);
-    throw new Error(error.message);
+    throw error;
   }
-
-  if (!data || data.length === 0) {
-    return 1;
-  }
-
-  return data[0].week_number + 1;
 }
 
 /**
@@ -186,20 +81,12 @@ export async function replaceWeeklyImages(
   weekNumber: number,
   opts: { driveFolderUrl?: string; userEmail?: string } = {}
 ): Promise<{ task_id: string; weekly_id: number }> {
-  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
-  const token = authStore.session?.access_token || '';
-
   const body: Record<string, string> = {};
   if (opts.driveFolderUrl) body.drive_folder_url = opts.driveFolderUrl;
   if (opts.userEmail) body.user_email = opts.userEmail;
 
-  const response = await fetch(`/worker/weekly/${weekNumber}/replace-images`, {
+  const response = await fetchWorkerRaw(`/weekly/${weekNumber}/replace-images`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: anonKey,
-      Authorization: `Bearer ${token}`,
-    },
     body: JSON.stringify(body),
   });
 

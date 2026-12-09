@@ -1,5 +1,5 @@
 import { subscribeToAudioProgress, unsubscribeFromAudioProgress } from '../services/realtime.js';
-import type { RealtimeChannel } from '@supabase/supabase-js';
+import type { EventSubscription } from '../services/realtime.js';
 
 export interface AudioTask {
   articleId: number;
@@ -13,18 +13,23 @@ type AudioStoreCallback = (tasks: AudioTask[]) => void;
 
 class AudioStore {
   private _tasks: AudioTask[] = [];
-  private _channels = new Map<number, RealtimeChannel>();
+  private _channels = new Map<number, EventSubscription>();
   private _listeners: AudioStoreCallback[] = [];
 
   get tasks(): AudioTask[] {
     return [...this._tasks];
   }
 
-  /** 開始追蹤一篇文稿的音頻生成 */
-  start(articleId: number, articleTitle: string): void {
+  /**
+   * 開始追蹤一篇文稿的音頻生成。
+   * 回傳訂閱的 ready（audio 事件不 replay，呼叫端應等 ready 後再觸發生成）。
+   */
+  start(articleId: number, articleTitle: string): Promise<void> {
     // 如果已有同篇正在 processing，不重複
     const existing = this._tasks.find(t => t.articleId === articleId);
-    if (existing?.status === 'processing') return;
+    if (existing?.status === 'processing') {
+      return this._channels.get(articleId)?.ready ?? Promise.resolve();
+    }
 
     // 移除舊的完成/失敗狀態
     this._tasks = this._tasks.filter(t => t.articleId !== articleId);
@@ -42,7 +47,7 @@ class AudioStore {
     const oldChannel = this._channels.get(articleId);
     if (oldChannel) unsubscribeFromAudioProgress(oldChannel);
 
-    // 訂閱 Realtime 進度
+    // 訂閱 SSE 進度
     const channel = subscribeToAudioProgress(articleId, (update) => {
       const task = this._tasks.find(t => t.articleId === articleId);
       if (!task) return;
@@ -65,6 +70,7 @@ class AudioStore {
     });
 
     this._channels.set(articleId, channel);
+    return channel.ready;
   }
 
   /** 手動關閉一個任務 */

@@ -13,7 +13,12 @@ import {
   uploadImage,
   getArticlesWithoutDescription,
   broadcastAudioProgress,
+  getSupabase,
 } from '../services/supabase.js';
+import { READ_RATE_LIMIT, WRITE_RATE_LIMIT, parsePositiveInt, userEmail } from './route-utils.js';
+
+const PLATFORMS = ['docs', 'digital'];
+const PAGE_SIZE = 1000;
 
 export const articleRoutes: FastifyPluginAsync = async (fastify) => {
   // Rewrite endpoint
@@ -36,7 +41,8 @@ export const articleRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
   }, async (request, reply) => {
-    const { article_id, user_email } = request.body;
+    const { article_id } = request.body;
+    const user_email = userEmail(request); // 不信任 body 的 user_email（可偽造）
 
     if (!article_id) {
       return reply.status(400).send({
@@ -381,5 +387,160 @@ export const articleRoutes: FastifyPluginAsync = async (fastify) => {
       count: articles.length,
       sample: articles.slice(0, 5).map(a => ({ id: a.id, title: a.title, platform: a.platform })),
     };
+  });
+
+  // =====================
+  // Dashboard 資料讀寫（取代瀏覽器直連 PostgREST）
+  // =====================
+
+  /** GET /articles?weekly_id=&platform=&category_id= → ArticleWithCategory[] */
+  fastify.get<{ Querystring: { weekly_id?: string; platform?: string; category_id?: string } }>(
+    '/articles',
+    { preHandler: [requireAuth], config: READ_RATE_LIMIT },
+    async (request, reply) => {
+      const q = request.query;
+      const weeklyId = parsePositiveInt(q.weekly_id);
+      if (weeklyId === null) return reply.status(400).send({ error: 'INVALID_PARAM', message: 'weekly_id is required' });
+      if (q.platform !== undefined && !PLATFORMS.includes(q.platform)) {
+        return reply.status(400).send({ error: 'INVALID_PARAM', message: 'Invalid platform' });
+      }
+      let categoryId: number | null = null;
+      if (q.category_id !== undefined) {
+        categoryId = parsePositiveInt(q.category_id);
+        if (categoryId === null) return reply.status(400).send({ error: 'INVALID_PARAM', message: 'Invalid category_id' });
+      }
+
+      let query = getSupabase()
+        .from('articles')
+        .select('*, category(*)')
+        .eq('weekly_id', weeklyId)
+        .order('category_id', { ascending: true })
+        .order('id', { ascending: true });
+      if (q.platform) query = query.eq('platform', q.platform);
+      if (categoryId) query = query.eq('category_id', categoryId);
+
+      const { data, error } = await query;
+      if (error) throw error;
+      return data ?? [];
+    },
+  );
+
+  /** GET /articles/counts?weekly_id=&platform= → { "<category_id>": n }（只含有文章的分類） */
+  fastify.get<{ Querystring: { weekly_id?: string; platform?: string } }>(
+    '/articles/counts',
+    { preHandler: [requireAuth], config: READ_RATE_LIMIT },
+    async (request, reply) => {
+      const weeklyId = parsePositiveInt(request.query.weekly_id);
+      const platform = request.query.platform;
+      if (weeklyId === null || platform === undefined || !PLATFORMS.includes(platform)) {
+        return reply.status(400).send({ error: 'INVALID_PARAM', message: 'weekly_id and platform are required' });
+      }
+      const counts: Record<string, number> = {};
+      for (let offset = 0; ; offset += PAGE_SIZE) {
+        const { data, error } = await getSupabase()
+          .from('articles')
+          .select('category_id')
+          .eq('weekly_id', weeklyId)
+          .eq('platform', platform)
+          .order('id', { ascending: true })
+          .range(offset, offset + PAGE_SIZE - 1);
+        if (error) throw error;
+        const rows = (data ?? []) as { category_id: number }[];
+        for (const r of rows) counts[String(r.category_id)] = (counts[String(r.category_id)] ?? 0) + 1;
+        if (rows.length < PAGE_SIZE) break;
+      }
+      return counts;
+    },
+  );
+
+  /** GET /articles/:id → ArticleWithCategory；404 ARTICLE_NOT_FOUND */
+  fastify.get<{ Params: { id: string } }>(
+    '/articles/:id',
+    { preHandler: [requireAuth], config: READ_RATE_LIMIT },
+    async (request, reply) => {
+      const id = parsePositiveInt(request.params.id);
+      if (id === null) return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid article id' });
+      const { data, error } = await getSupabase()
+        .from('articles')
+        .select('*, category(*)')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return reply.status(404).send({ error: 'ARTICLE_NOT_FOUND', message: `Article ${id} not found` });
+      return data;
+    },
+  );
+
+  /** PATCH /articles/:id { title?, content? } → 更新後 Article（不含 category） */
+  fastify.patch<{ Params: { id: string }; Body: { title?: string; content?: string } }>(
+    '/articles/:id',
+    {
+      preHandler: [requireAuth],
+      config: WRITE_RATE_LIMIT,
+      // 預設 1 MiB 會擋掉 ~34 萬字以上的中文稿（UTF-8 每字 3 bytes）；配合 content maxLength 2,000,000 字
+      bodyLimit: 8 * 1024 * 1024,
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: 500 },
+            content: { type: 'string', maxLength: 2_000_000 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const id = parsePositiveInt(request.params.id);
+      if (id === null) return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid article id' });
+
+      const { data: old, error: oldError } = await getSupabase()
+        .from('articles')
+        .select('id, weekly_id, platform, title, content')
+        .eq('id', id)
+        .maybeSingle();
+      if (oldError) throw oldError;
+      if (!old) return reply.status(404).send({ error: 'ARTICLE_NOT_FOUND', message: `Article ${id} not found` });
+
+      const body = request.body;
+      const update: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (body.title !== undefined) update.title = body.title;
+      if (body.content !== undefined) update.content = body.content;
+
+      const { data, error } = await getSupabase()
+        .from('articles')
+        .update(update)
+        .eq('id', id)
+        .select()
+        .single();
+      if (error) throw error;
+      const updated = data as { title: string; content: string };
+      const oldRow = old as { weekly_id: number; platform: string; title: string; content: string | null };
+
+      await insertAuditLog({
+        user_email: userEmail(request),
+        action: 'update',
+        table_name: 'articles',
+        record_id: id,
+        old_data: { title: oldRow.title },
+        new_data: { title: updated.title },
+        metadata: {
+          weekly_id: oldRow.weekly_id,
+          platform: oldRow.platform,
+          content_changed: body.content !== undefined && body.content !== oldRow.content,
+          old_length: oldRow.content?.length ?? 0,
+          new_length: updated.content?.length ?? 0,
+        },
+      });
+      return data;
+    },
+  );
+
+  /** GET /categories → Category[]（sort_order） */
+  fastify.get('/categories', { preHandler: [requireAuth], config: READ_RATE_LIMIT }, async () => {
+    const { data, error } = await getSupabase().from('category').select('*').order('sort_order', { ascending: true });
+    if (error) throw error;
+    return data ?? [];
   });
 };

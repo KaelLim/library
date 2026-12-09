@@ -1,8 +1,13 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { getSupabase } from './supabase.js';
-import { updateAiActivity } from '../server.js';
 import { checkAiTimeout, resolveTimeoutConfig } from './ai-timeout.js';
 import type { RealtimeChannel } from '@supabase/supabase-js';
+import { isLocalDelivery, publishEvent } from './event-hub.js';
+
+// 原本 import '../server.js' 的 updateAiActivity（已是 no-op）。不可再 import server.js：
+// CLI（npm run import）經 worker.ts → ai-parser → 本檔載入時會連帶啟動整個 HTTP server 並
+// enableLocalDelivery()，導致 CLI 的進度事件只在 CLI 行程內派送、dashboard 收不到。
+function updateAiActivity(): void {}
 
 // Type definitions for Claude Agent SDK query messages
 interface QueryStreamEvent {
@@ -82,6 +87,8 @@ async function getOrCreateChannel(weeklyId: number, logTag?: string): Promise<Re
  */
 export async function cleanupChannel(weeklyId: number, logTag?: string): Promise<void> {
   const logPrefix = logTag ? `[Query:${logTag}]` : '[Query]';
+  // server 行程（local delivery）不建 Realtime channel → no-op
+  if (isLocalDelivery()) return;
   const channel = channelCache.get(weeklyId);
   if (channel) {
     try {
@@ -115,19 +122,22 @@ export async function runSessionWithStreaming(
   } = options;
   const logPrefix = logTag ? `[Query:${logTag}]` : '[Query]';
 
-  // 取得或建立 channel（使用快取避免重複建立）
-  const channel = await getOrCreateChannel(weeklyId, logTag);
+  // server 行程：經 event hub（SSE）派送；CLI 行程：取得或建立 Realtime channel（使用快取避免重複建立）
+  const local = isLocalDelivery();
+  const channel = local ? null : await getOrCreateChannel(weeklyId, logTag);
 
   // 廣播函數
   const broadcast = async (data: SessionMessage) => {
+    const payload = { data, timestamp: new Date().toISOString() };
     try {
+      if (!channel) {
+        await publishEvent(`import:${weeklyId}`, 'session_output', payload);
+        return;
+      }
       await channel.send({
         type: 'broadcast',
         event: 'session_output',
-        payload: {
-          data,
-          timestamp: new Date().toISOString(),
-        },
+        payload,
       });
     } catch (err) {
       console.error(`${logPrefix} Broadcast error:`, err);

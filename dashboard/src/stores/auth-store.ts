@@ -4,6 +4,7 @@ import type { User, Session } from '@supabase/supabase-js';
 type AuthCallback = (isAuthenticated: boolean) => void;
 
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const WORKER_URL = import.meta.env.VITE_WORKER_URL || '/worker';
 
 class AuthStore {
   private _user: User | null = null;
@@ -51,7 +52,12 @@ class AuthStore {
 
       this._session = validSession;
       this._user = validSession.user;
-      this._isAllowed = await this.checkAllowedUser(validSession.user.email);
+      try {
+        this._isAllowed = await this.checkAllowedUser(validSession);
+      } catch (error) {
+        // worker 不可用（503/網路）：維持未授權狀態，不中斷初始化
+        console.error('[Auth] allowed-user check failed:', error);
+      }
     }
 
     // Listen for auth changes
@@ -66,7 +72,7 @@ class AuthStore {
 
       try {
         if (session?.user?.email) {
-          this._isAllowed = await this.checkAllowedUser(session.user.email);
+          this._isAllowed = await this.checkAllowedUser(session);
         } else {
           this._isAllowed = false;
         }
@@ -124,17 +130,23 @@ class AuthStore {
     }
   }
 
-  private async checkAllowedUser(email: string | undefined): Promise<boolean> {
-    if (!email) return false;
+  /**
+   * 經 worker `GET /worker/me` 確認是否為 allowed_users（is_active）。
+   * 200 → true；401/403 → false；其他（503、網路錯）→ throw（呼叫端保持原狀態）
+   */
+  private async checkAllowedUser(session: Session): Promise<boolean> {
+    if (!session.user?.email) return false;
 
-    const { data, error } = await supabase
-      .from('allowed_users')
-      .select('is_active')
-      .eq('email', email)
-      .single();
+    const resp = await fetch(`${WORKER_URL}/me`, {
+      headers: {
+        'apikey': SUPABASE_ANON_KEY,
+        'Authorization': `Bearer ${session.access_token}`,
+      },
+    });
 
-    if (error || !data) return false;
-    return data.is_active === true;
+    if (resp.ok) return true;
+    if (resp.status === 401 || resp.status === 403) return false;
+    throw new Error(`Allowed-user check failed with status ${resp.status}`);
   }
 
   private clearState(): void {

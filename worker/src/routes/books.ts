@@ -1,8 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { requireAuth } from '../middleware/auth.js';
+import type { BookInsert } from '../types/index.js';
 import {
   getBooksCategories,
-  getBooks,
   getBookById,
   updateBook,
   deleteBook,
@@ -11,7 +11,15 @@ import {
   getBooksWithoutThumbnail,
   downloadBookPdf,
   insertAuditLog,
+  getSupabase,
 } from '../services/supabase.js';
+import {
+  READ_RATE_LIMIT,
+  WRITE_RATE_LIMIT,
+  parseNonNegativeInt,
+  parsePositiveInt,
+  userEmail,
+} from './route-utils.js';
 import { extractPdfThumbnail, isQpdfAvailable } from '../services/pdf-compressor.js';
 import {
   MAX_COVER_SIZE,
@@ -23,22 +31,62 @@ import {
 
 export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   // 取得所有電子書分類
-  fastify.get('/categories', { preHandler: [requireAuth] }, async () => {
+  fastify.get('/categories', { preHandler: [requireAuth], config: READ_RATE_LIMIT }, async () => {
     const categories = await getBooksCategories();
     return { success: true, categories };
   });
 
-  // 取得所有電子書
+  // 取得電子書列表（dashboard 分頁；與原 PostgREST 查詢一致：publish_date desc + exact count）
   fastify.get<{
     Querystring: { category_id?: string; limit?: string; offset?: string };
-  }>('/', { preHandler: [requireAuth] }, async (request) => {
+  }>('/', { preHandler: [requireAuth], config: READ_RATE_LIMIT }, async (request, reply) => {
     const { category_id, limit, offset } = request.query;
-    const books = await getBooks({
-      categoryId: category_id ? parseInt(category_id, 10) : undefined,
-      limit: limit ? parseInt(limit, 10) : 20,
-      offset: offset ? parseInt(offset, 10) : 0,
+    let categoryId: number | null = null;
+    if (category_id !== undefined) {
+      categoryId = parsePositiveInt(category_id);
+      if (categoryId === null) return reply.status(400).send({ error: 'INVALID_PARAM', message: 'Invalid category_id' });
+    }
+    let lim = 24;
+    if (limit !== undefined) {
+      const l = parsePositiveInt(limit);
+      if (l === null) return reply.status(400).send({ error: 'INVALID_PARAM', message: 'Invalid limit' });
+      lim = Math.min(l, 100);
+    }
+    let off = 0;
+    if (offset !== undefined) {
+      const o = parseNonNegativeInt(offset);
+      if (o === null) return reply.status(400).send({ error: 'INVALID_PARAM', message: 'Invalid offset' });
+      off = o;
+    }
+
+    let query = getSupabase()
+      .from('books')
+      .select('*, category:books_category(*)', { count: 'exact' })
+      .order('publish_date', { ascending: false });
+    if (categoryId) query = query.eq('category_id', categoryId);
+    query = query.range(off, off + lim - 1);
+
+    const { data, error, count } = await query;
+    if (error) throw error;
+    return { success: true, books: data ?? [], total: count ?? 0 };
+  });
+
+  // 各分類 + 全部的書籍數（每個分類都給 key，0 也給）
+  fastify.get('/counts', { preHandler: [requireAuth], config: READ_RATE_LIMIT }, async () => {
+    const categories = await getBooksCategories();
+    const sb = getSupabase();
+    const results = await Promise.all([
+      sb.from('books').select('id', { count: 'exact', head: true }),
+      ...categories.map((cat) =>
+        sb.from('books').select('id', { count: 'exact', head: true }).eq('category_id', cat.id),
+      ),
+    ]);
+    for (const r of results) if (r.error) throw r.error;
+    const counts: Record<string, number> = { all: results[0].count ?? 0 };
+    categories.forEach((cat, i) => {
+      counts[String(cat.id)] = results[i + 1].count ?? 0;
     });
-    return { success: true, books };
+    return counts;
   });
 
   // 取得單一電子書
@@ -112,6 +160,8 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
 
     let result;
     try {
+      // audit 身分只信任已驗證的登入者，不用 multipart 帶進來的 user_email
+      fields.user_email = userEmail(request) ?? '';
       result = startBookCreate({
         rawPdfBuffer,
         pdfFilename,
@@ -135,23 +185,56 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // 更新電子書
+  // 只允許 dashboard 編輯對話框可改的欄位（id / book_id / pdf_path / thumbnail_url / hits / 時間戳不可經此改動；
+  // Fastify 預設 ajv removeAdditional 會剝除白名單外欄位）
   fastify.put<{
     Params: { id: string };
-    Body: Record<string, unknown>;
-  }>('/:id', { preHandler: [requireAuth] }, async (request, reply) => {
-    const bookId = parseInt(request.params.id, 10);
-    const updates = request.body;
+    Body: Partial<BookInsert>;
+  }>(
+    '/:id',
+    {
+      preHandler: [requireAuth],
+      config: WRITE_RATE_LIMIT,
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: 500 },
+            category_id: { type: ['integer', 'null'] },
+            introtext: { type: ['string', 'null'] },
+            author: { type: ['string', 'null'] },
+            author_introtext: { type: ['string', 'null'] },
+            publisher: { type: ['string', 'null'] },
+            book_date: { type: ['string', 'null'] },
+            publish_date: { type: ['string', 'null'] },
+            isbn: { type: ['string', 'null'] },
+            catalogue: { type: ['string', 'null'] },
+            copyright: { type: ['string', 'null'] },
+            online_purchase: { type: ['string', 'null'] },
+            language: { type: 'string', maxLength: 20 },
+            turn_page: { type: 'string', enum: ['left', 'right'] },
+            download: { type: 'boolean' },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const bookId = parsePositiveInt(request.params.id);
+      if (bookId === null) {
+        return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid book id' });
+      }
 
-    try {
-      const book = await updateBook(bookId, updates as any);
-      return { success: true, book };
-    } catch (error) {
-      return reply.status(500).send({
-        error: 'BOOK_UPDATE_ERROR',
-        message: error instanceof Error ? error.message : 'Unknown error',
-      });
-    }
-  });
+      try {
+        const book = await updateBook(bookId, request.body);
+        return { success: true, book };
+      } catch (error) {
+        request.log.error({ err: error, bookId }, 'book update failed');
+        return reply.status(500).send({ error: 'BOOK_UPDATE_ERROR', message: '更新電子書失敗' });
+      }
+    },
+  );
 
   // 替換電子書 PDF（multipart，202 + broadcast）
   // book_id 保持不變，pdf_path 指向新檔，舊 PDF 自動清除
@@ -218,6 +301,7 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
 
       let result;
       try {
+        fields.user_email = userEmail(request) ?? '';
         result = startBookPdfReplace({
           book,
           rawPdfBuffer,
@@ -341,11 +425,40 @@ export const bookRoutes: FastifyPluginAsync = async (fastify) => {
   // 刪除電子書
   fastify.delete<{
     Params: { id: string };
-  }>('/:id', { preHandler: [requireAuth] }, async (request, reply) => {
-    const bookId = parseInt(request.params.id, 10);
+  }>('/:id', { preHandler: [requireAuth], config: WRITE_RATE_LIMIT }, async (request, reply) => {
+    const bookId = parsePositiveInt(request.params.id);
+    if (bookId === null) {
+      return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid book id' });
+    }
+
+    // 不用 getBookById：它吞掉錯誤，DB/網路錯誤會被誤報成 404
+    const { data: book, error: fetchError } = await getSupabase()
+      .from('books')
+      .select('title, book_id, pdf_path, thumbnail_url')
+      .eq('id', bookId)
+      .maybeSingle();
+    if (fetchError) throw fetchError;
+    if (!book) {
+      return reply.status(404).send({ error: 'BOOK_NOT_FOUND', message: `Book ${bookId} not found` });
+    }
 
     try {
       await deleteBook(bookId);
+      // Storage 檔案維持不刪（parity）
+      await insertAuditLog({
+        user_email: userEmail(request),
+        action: 'delete',
+        table_name: 'books',
+        record_id: bookId,
+        old_data: {
+          title: book.title,
+          book_id: book.book_id,
+          pdf_path: book.pdf_path,
+          thumbnail_url: book.thumbnail_url,
+        },
+        new_data: null,
+        metadata: null,
+      });
       return { success: true, message: 'Book deleted' };
     } catch (error) {
       return reply.status(500).send({

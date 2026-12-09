@@ -1,4 +1,4 @@
-import { supabase } from './supabase.js';
+import { fetchWorker } from './worker.js';
 import type { AuditLog, AuditAction } from '../types/database.js';
 
 export interface LogsFilter {
@@ -20,70 +20,37 @@ export interface LogsStats {
 export async function getAuditLogs(filter: LogsFilter = {}): Promise<AuditLog[]> {
   const { action, days, limit = 50, offset = 0 } = filter;
 
-  let query = supabase
-    .from('audit_logs')
-    .select('*')
-    .order('created_at', { ascending: false });
-
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (action) {
-    query = query.eq('action', action);
+    params.set('action', action);
   }
-
   if (days) {
-    const since = new Date();
-    since.setDate(since.getDate() - days);
-    query = query.gte('created_at', since.toISOString());
+    params.set('days', String(days));
   }
 
-  query = query.range(offset, offset + limit - 1);
+  return fetchWorker<AuditLog[]>(`/logs?${params}`);
+}
 
-  const { data, error } = await query;
-  if (error) throw error;
-  return data || [];
+interface LogsStatsResponse {
+  today_count: number;
+  last_import: AuditLog | null;
+  last_error: AuditLog | null;
 }
 
 /**
  * 取得統計摘要
+ * 「今日」以瀏覽器本地午夜為準（worker 容器為 UTC，故由前端算好傳入）
  */
 export async function getLogsStats(): Promise<LogsStats> {
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
 
-  const [todayResult, lastImportResult, lastErrorResult] = await Promise.all([
-    // 今日操作數
-    supabase
-      .from('audit_logs')
-      .select('id', { count: 'exact', head: true })
-      .gte('created_at', todayStart.toISOString()),
-
-    // 最近成功匯入
-    supabase
-      .from('audit_logs')
-      .select('*')
-      .eq('action', 'import')
-      .eq('metadata->>step', 'completed')
-      .order('created_at', { ascending: false })
-      .limit(1),
-
-    // 最近匯入失敗
-    supabase
-      .from('audit_logs')
-      .select('*')
-      .eq('action', 'import')
-      .eq('metadata->>step', 'failed')
-      .order('created_at', { ascending: false })
-      .limit(1),
-  ]);
-
-  if (todayResult.error) throw todayResult.error;
-  if (lastImportResult.error) throw lastImportResult.error;
-  if (lastErrorResult.error) throw lastErrorResult.error;
-
-  const lastImport = lastImportResult.data?.[0];
-  const lastError = lastErrorResult.data?.[0];
+  const params = new URLSearchParams({ today_start: todayStart.toISOString() });
+  const { today_count, last_import: lastImport, last_error: lastError } =
+    await fetchWorker<LogsStatsResponse>(`/logs/stats?${params}`);
 
   return {
-    todayCount: todayResult.count ?? 0,
+    todayCount: today_count ?? 0,
     lastImport: lastImport
       ? {
           weeklyId: lastImport.record_id ?? (lastImport.metadata as Record<string, unknown>)?.weekly_id as number ?? 0,
@@ -100,28 +67,10 @@ export async function getLogsStats(): Promise<LogsStats> {
 }
 
 /**
- * 取得各 action 的 count（用於 tabs）
+ * 取得各 action 的 count（用於 tabs）；worker 以 head count 計算，不受 max-rows 截斷
  */
 export async function getActionCounts(days?: number): Promise<Record<string, number>> {
-  let query = supabase
-    .from('audit_logs')
-    .select('action');
-
-  if (days) {
-    const since = new Date();
-    since.setDate(since.getDate() - days);
-    query = query.gte('created_at', since.toISOString());
-  }
-
-  const { data, error } = await query;
-  if (error) throw error;
-
-  const counts: Record<string, number> = {};
-  let total = 0;
-  for (const row of data || []) {
-    counts[row.action] = (counts[row.action] || 0) + 1;
-    total++;
-  }
-  counts['all'] = total;
-  return counts;
+  const qs = days ? `?days=${days}` : '';
+  const counts = await fetchWorker<Record<string, number>>(`/logs/action-counts${qs}`);
+  return { ...counts, all: counts.all ?? 0 };
 }

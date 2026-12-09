@@ -8,10 +8,9 @@ import {
   uploadBookCover,
   replaceBookPdf,
 } from '../../services/books.js';
-import { subscribeToBookUploadProgress, unsubscribeFromBookUploadProgress } from '../../services/realtime.js';
+import { subscribeToBookUploadProgress, unsubscribeFromBookUploadProgress, type EventSubscription } from '../../services/realtime.js';
 import { authStore } from '../../stores/auth-store.js';
 import { toastStore } from '../../stores/toast-store.js';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import '../ui/tc-dialog.js';
 import '../ui/tc-button.js';
 import '../ui/tc-spinner.js';
@@ -343,7 +342,7 @@ export class TcBookEditDialog extends LitElement {
   @state() private regenerateThumbnail = false;
   @state() private pdfReplacing = false;
   @state() private pdfStep = '';
-  private pdfChannel: RealtimeChannel | null = null;
+  private pdfChannel: EventSubscription | null = null;
 
   @query('#cover-edit-input') private coverInput!: HTMLInputElement;
   @query('#pdf-replace-input') private pdfInput!: HTMLInputElement;

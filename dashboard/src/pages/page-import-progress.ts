@@ -1,12 +1,12 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { Router } from '@vaadin/router';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { ImportStep } from '../types/index.js';
 import {
   subscribeToImportProgress,
   unsubscribeFromImportProgress,
   getLatestImportStatus,
+  type EventSubscription,
   extractTextFromSessionOutput,
   type SessionOutputUpdate,
 } from '../services/realtime.js';
@@ -59,7 +59,7 @@ export class PageImportProgress extends LitElement {
   @state()
   private failedStep: ImportStep | '' = '';
 
-  private channel?: RealtimeChannel;
+  private channel?: EventSubscription;
 
   async connectedCallback(): Promise<void> {
     super.connectedCallback();
@@ -70,6 +70,8 @@ export class PageImportProgress extends LitElement {
     if (this.weekNumber > 0) {
       // Load current status first
       await this.loadCurrentStatus();
+      // 載入期間若已離開頁面，不要再開 SSE 連線（避免洩漏）
+      if (!this.isConnected) return;
       // Then subscribe to updates
       this.subscribeToUpdates();
     }

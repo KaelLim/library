@@ -6,7 +6,9 @@ import {
   setWeeklyDriveFolderUrl,
   insertAuditLog,
   broadcastImageReplaceProgress,
+  getSupabase,
 } from '../services/supabase.js';
+import { READ_RATE_LIMIT, WRITE_RATE_LIMIT, parsePositiveInt, userEmail } from './route-utils.js';
 import { extractFolderId, listImagesRecursive, type DriveFile } from '../services/google-drive.js';
 import {
   getServiceAccessToken,
@@ -16,8 +18,200 @@ import { replaceWithDriveHighRes } from '../services/image-matcher.js';
 import { parseDrivePrefix, tripleKey } from '../services/image-code.js';
 
 const FOLDER_URL_RE = /\/folders\/([a-zA-Z0-9_-]+)/;
+const WEEKLY_STATUSES = ['draft', 'published', 'archived'] as const;
+const PAGE_SIZE = 1000;
+
+/** 所有 platform='docs' 文章的 weekly_id 計數（依 id 分頁抓到盡，避免 PostgREST max-rows 截斷） */
+async function countDocsArticlesByWeekly(): Promise<Map<number, number>> {
+  const counts = new Map<number, number>();
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data, error } = await getSupabase()
+      .from('articles')
+      .select('weekly_id')
+      .eq('platform', 'docs')
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
+    if (error) throw error;
+    const rows = (data ?? []) as { weekly_id: number }[];
+    for (const r of rows) counts.set(r.weekly_id, (counts.get(r.weekly_id) ?? 0) + 1);
+    if (rows.length < PAGE_SIZE) break;
+  }
+  return counts;
+}
+
+/**
+ * 遞迴列出 bucket 內 prefix 下所有檔案（entry.id 為 null 者為資料夾）。
+ * list 每層 limit 1000、分頁到盡；列出失敗只 log（parity：清檔失敗不擋刪除）。
+ */
+export async function listStorageFilesRecursive(bucket: string, prefix: string, depth = 0): Promise<string[]> {
+  if (depth > 10) return [];
+  const files: string[] = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data, error } = await getSupabase()
+      .storage.from(bucket)
+      .list(prefix, { limit: PAGE_SIZE, offset });
+    if (error) {
+      console.warn(`[weekly] storage list failed for ${bucket}/${prefix}:`, error);
+      break;
+    }
+    const entries = data ?? [];
+    for (const entry of entries) {
+      const path = `${prefix}/${entry.name}`;
+      if (entry.id) files.push(path);
+      else files.push(...(await listStorageFilesRecursive(bucket, path, depth + 1)));
+    }
+    if (entries.length < PAGE_SIZE) break;
+  }
+  return files;
+}
 
 export const weeklyRoutes: FastifyPluginAsync = async (fastify) => {
+  /**
+   * GET /weekly?status= → WeeklyWithCount[]（article_count = platform='docs' 文章數）
+   */
+  fastify.get<{ Querystring: { status?: string } }>(
+    '/',
+    { preHandler: [requireAuth], config: READ_RATE_LIMIT },
+    async (request, reply) => {
+      const { status } = request.query;
+      if (status !== undefined && !(WEEKLY_STATUSES as readonly string[]).includes(status)) {
+        return reply.status(400).send({ error: 'INVALID_PARAM', message: 'Invalid status' });
+      }
+      let query = getSupabase().from('weekly').select('*').order('week_number', { ascending: false });
+      if (status) query = query.eq('status', status);
+      const { data, error } = await query;
+      if (error) throw error;
+      const rows = (data ?? []) as { week_number: number }[];
+      if (rows.length === 0) return [];
+      // 與舊 dashboard 相同：計數失敗仍回列表（不帶 article_count），不讓整頁 500
+      let counts: Map<number, number>;
+      try {
+        counts = await countDocsArticlesByWeekly();
+      } catch (err) {
+        request.log.warn({ err }, '[weekly] article count failed; returning list without article_count');
+        return rows;
+      }
+      return rows.map((w) => ({ ...w, article_count: counts.get(w.week_number) ?? 0 }));
+    },
+  );
+
+  /** GET /weekly/next-number → { week_number }（max+1；空表 1） */
+  fastify.get('/next-number', { preHandler: [requireAuth], config: READ_RATE_LIMIT }, async () => {
+    const { data, error } = await getSupabase()
+      .from('weekly')
+      .select('week_number')
+      .order('week_number', { ascending: false })
+      .limit(1);
+    if (error) throw error;
+    const max = (data as { week_number: number }[] | null)?.[0]?.week_number;
+    return { week_number: typeof max === 'number' ? max + 1 : 1 };
+  });
+
+  /** GET /weekly/:id → Weekly 整列（含 import_step / import_progress …） */
+  fastify.get<{ Params: { id: string } }>(
+    '/:id',
+    { preHandler: [requireAuth], config: READ_RATE_LIMIT },
+    async (request, reply) => {
+      const id = parsePositiveInt(request.params.id);
+      if (id === null) return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid weekly id' });
+      const weekly = await getWeekly(id);
+      if (!weekly) return reply.status(404).send({ error: 'NOT_FOUND', message: `Weekly ${id} not found` });
+      return weekly;
+    },
+  );
+
+  /** PATCH /weekly/:id { status, publish_date? } → 更新後 Weekly 整列 */
+  fastify.patch<{
+    Params: { id: string };
+    Body: { status: (typeof WEEKLY_STATUSES)[number]; publish_date?: string | null };
+  }>(
+    '/:id',
+    {
+      preHandler: [requireAuth],
+      config: WRITE_RATE_LIMIT,
+      schema: {
+        body: {
+          type: 'object',
+          required: ['status'],
+          additionalProperties: false,
+          properties: {
+            status: { type: 'string', enum: [...WEEKLY_STATUSES] },
+            publish_date: { anyOf: [{ type: 'string', maxLength: 40 }, { type: 'null' }] },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const id = parsePositiveInt(request.params.id);
+      if (id === null) return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid weekly id' });
+      const old = await getWeekly(id);
+      if (!old) return reply.status(404).send({ error: 'NOT_FOUND', message: `Weekly ${id} not found` });
+
+      const { status, publish_date } = request.body;
+      const update: Record<string, unknown> = { status, updated_at: new Date().toISOString() };
+      if (publish_date !== undefined) update.publish_date = publish_date;
+
+      const { data, error } = await getSupabase()
+        .from('weekly')
+        .update(update)
+        .eq('week_number', id)
+        .select()
+        .single();
+      if (error) throw error;
+      const updated = data as { status: string; publish_date: string | null };
+
+      await insertAuditLog({
+        user_email: userEmail(request),
+        action: 'update',
+        table_name: 'weekly',
+        record_id: id,
+        old_data: { status: old.status, publish_date: old.publish_date },
+        new_data: { status: updated.status, publish_date: updated.publish_date },
+        metadata: null,
+      });
+      return data;
+    },
+  );
+
+  /** DELETE /weekly/:id → 清 Storage articles/{id}（遞迴）+ 刪 weekly（CASCADE articles） */
+  fastify.delete<{ Params: { id: string } }>(
+    '/:id',
+    { preHandler: [requireAuth], config: WRITE_RATE_LIMIT },
+    async (request, reply) => {
+      const id = parsePositiveInt(request.params.id);
+      if (id === null) return reply.status(400).send({ error: 'INVALID_ID', message: 'Invalid weekly id' });
+      const old = await getWeekly(id);
+      if (!old) return reply.status(404).send({ error: 'NOT_FOUND', message: `Weekly ${id} not found` });
+
+      let removedFiles = 0;
+      try {
+        const files = await listStorageFilesRecursive('weekly', `articles/${id}`);
+        for (let i = 0; i < files.length; i += PAGE_SIZE) {
+          const batch = files.slice(i, i + PAGE_SIZE);
+          const { error } = await getSupabase().storage.from('weekly').remove(batch);
+          if (error) request.log.warn({ err: error }, `[weekly] storage remove failed for weekly ${id}`);
+          else removedFiles += batch.length;
+        }
+      } catch (err) {
+        request.log.warn({ err }, `[weekly] storage cleanup failed for weekly ${id} (continuing)`);
+      }
+
+      const { error } = await getSupabase().from('weekly').delete().eq('week_number', id);
+      if (error) throw error;
+
+      await insertAuditLog({
+        user_email: userEmail(request),
+        action: 'delete',
+        table_name: 'weekly',
+        record_id: id,
+        old_data: { status: old.status, publish_date: old.publish_date },
+        new_data: null,
+        metadata: { removed_files: removedFiles },
+      });
+      return { success: true, removed_files: removedFiles };
+    },
+  );
+
   /**
    * 從 Drive 補圖（已上架週報用）
    * POST /weekly/:id/replace-images
@@ -47,7 +241,8 @@ export const weeklyRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(404).send({ error: 'NOT_FOUND', message: `Weekly ${weeklyId} not found` });
       }
 
-      const { drive_folder_url: bodyFolderUrl, user_email } = request.body || {};
+      const { drive_folder_url: bodyFolderUrl } = request.body || {};
+      const user_email = userEmail(request); // 不信任 body 的 user_email（可偽造）
       const driveFolderUrl = bodyFolderUrl || weekly.drive_folder_url;
 
       if (!driveFolderUrl || !FOLDER_URL_RE.test(driveFolderUrl)) {

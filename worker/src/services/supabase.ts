@@ -2,6 +2,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { randomUUID } from 'crypto';
 import type { Article, AuditLog, Category, Weekly, Book, BookInsert, BooksCategory } from '../types/index.js';
 import { toProgressRow } from './import-progress-row.js';
+import { publishEvent } from './event-hub.js';
 
 let supabase: SupabaseClient;
 
@@ -15,6 +16,11 @@ export function initSupabase() {
 
   supabase = createClient(url, key);
   return supabase;
+}
+
+/** 測試用：注入假的 Supabase client */
+export function __setSupabaseForTests(client: SupabaseClient): void {
+  supabase = client;
 }
 
 export function getSupabase() {
@@ -246,19 +252,13 @@ export async function clearImportProgress(weeklyId: number): Promise<void> {
 }
 
 /**
- * 廣播匯入進度到 Realtime channel
+ * 廣播匯入進度（server 行程：SSE event hub；CLI：Realtime channel）
  */
 export async function broadcastImportProgress(
   weeklyId: number,
   progress: ImportProgress
 ): Promise<void> {
-  const channel = getSupabase().channel(`import:${weeklyId}`);
-
-  await channel.send({
-    type: 'broadcast',
-    event: 'progress',
-    payload: progress,
-  });
+  await publishEvent(`import:${weeklyId}`, 'progress', progress);
 }
 
 /**
@@ -268,13 +268,7 @@ export async function broadcastAudioProgress(
   articleId: number,
   data: { status: 'processing' | 'completed' | 'failed'; message: string; mp3Url?: string; srtUrl?: string; duration?: number }
 ): Promise<void> {
-  const channel = getSupabase().channel(`audio:${articleId}`);
-
-  await channel.send({
-    type: 'broadcast',
-    event: 'progress',
-    payload: data,
-  });
+  await publishEvent(`audio:${articleId}`, 'progress', data);
 }
 
 /**
@@ -284,13 +278,7 @@ export async function broadcastBookUploadProgress(
   taskId: string,
   data: { step: 'compressing' | 'uploading' | 'thumbnail' | 'saving' | 'completed' | 'failed'; progress?: string; error?: string; book?: Record<string, unknown> }
 ): Promise<void> {
-  const channel = getSupabase().channel(`book-upload:${taskId}`);
-
-  await channel.send({
-    type: 'broadcast',
-    event: 'progress',
-    payload: data,
-  });
+  await publishEvent(`book-upload:${taskId}`, 'progress', data);
 }
 
 /**
@@ -300,13 +288,7 @@ export async function broadcastImageReplaceProgress(
   taskId: string,
   data: { step: 'preparing' | 'matching' | 'replacing' | 'completed' | 'failed'; progress?: string; error?: string; replaced?: number }
 ): Promise<void> {
-  const channel = getSupabase().channel(`image-replace:${taskId}`);
-
-  await channel.send({
-    type: 'broadcast',
-    event: 'progress',
-    payload: data,
-  });
+  await publishEvent(`image-replace:${taskId}`, 'progress', data);
 }
 
 // =====================
