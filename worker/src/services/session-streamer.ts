@@ -29,7 +29,7 @@ type QueryMessage = QueryStreamEvent | QueryResult | { type: string };
 
 export interface SessionStreamOptions {
   weeklyId: number;
-  model?: string; // 省略 = 帳號預設模型（不寫死版本）
+  model?: string; // 預設 DEFAULT_MODEL
   allowedTools?: string[];
   maxTurns?: number; // Claude 最多來回幾次，預設 1
   chunkSize?: number; // 每多少字元廣播一次，預設 100
@@ -39,6 +39,8 @@ export interface SessionStreamOptions {
 }
 
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+// 'opus' 是 alias，自動對應現行最新 Opus（不寫死版本號）；帳號預設模型可能是 Sonnet，品質優先故明確指定。
+export const DEFAULT_MODEL = 'opus';
 // 匯入的 AI 步驟（解析、改寫、摘要）以 medium 兼顧品質與速度；個別呼叫可覆寫。
 export const DEFAULT_EFFORT: EffortLevel = 'medium';
 
@@ -125,7 +127,7 @@ export async function runSessionWithStreaming(
 ): Promise<SessionResult> {
   const {
     weeklyId,
-    model,
+    model = DEFAULT_MODEL,
     allowedTools = [],
     maxTurns = 1,
     chunkSize = 100,
@@ -194,7 +196,7 @@ export async function runSessionWithStreaming(
     for await (const msg of query({
       prompt: generateMessages() as any,
       options: {
-        ...(model ? { model } : {}),
+        model,
         allowedTools,
         maxTurns,
         includePartialMessages: true, // 關鍵！啟用 token-level streaming
