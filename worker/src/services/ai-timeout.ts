@@ -2,9 +2,9 @@
 //
 // 背景：舊版只有單一 2 分鐘 IDLE_TIMEOUT，且檢查寫在 for-await 迴圈內、在
 // lastActivityTime 重設之前，因此它同時把「等第一個 token 的時間」也卡在 2 分鐘。
-// Opus 冷啟動 + 整份週報 markdown 的 prefill 常逼近/超過 2 分鐘，導致一次正常但較慢
+// 模型冷啟動 + thinking + 整份週報 markdown 的 prefill 常逼近/超過 2 分鐘，導致一次正常但較慢
 // 的查詢被誤殺（false positive）。這裡把逾時拆成兩段預算：
-//   - 首個內容 token 之前：較寬鬆的 firstTokenTimeoutMs（預設 5 分鐘）
+//   - 首個內容 token 之前：較寬鬆的 firstTokenTimeoutMs（預設 10 分鐘）
 //   - 首個內容 token 之後：較緊的 idleTimeoutMs（預設 2 分鐘，維持原本語意）
 // 注意「首個內容 token」指第一個 text_delta，而非 SDK 立刻送出的 init 訊息。
 
@@ -13,7 +13,7 @@ export interface TimeoutConfig {
   idleTimeoutMs: number;
 }
 
-export const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 10 * 60 * 1000; // 首個 token 預算（10 分鐘；opus 語義判讀 + thinking 較久）
+export const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 10 * 60 * 1000; // 首個 token 預算（10 分鐘；語義判讀 + thinking 較久）
 export const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000; // 中途閒置上限
 
 /**

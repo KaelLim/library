@@ -20,8 +20,9 @@ interface QueryStreamEvent {
 
 interface QueryResult {
   type: 'result';
-  subtype: 'success' | 'error';
+  subtype: string; // 'success' | 'error_*'
   result?: string;
+  stop_reason?: string | null;
 }
 
 type QueryMessage = QueryStreamEvent | QueryResult | { type: string };
@@ -34,6 +35,17 @@ export interface SessionStreamOptions {
   chunkSize?: number; // 每多少字元廣播一次，預設 100
   systemPrompt?: string; // NEW — custom system prompt (skill body)
   logTag?: string; // NEW — e.g. 'parse-weekly'; prefixed to console logs
+  effort?: EffortLevel; // 思考深度，預設 DEFAULT_EFFORT
+}
+
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+// 匯入的 AI 步驟（解析、改寫、摘要）以 medium 兼顧品質與速度；個別呼叫可覆寫。
+export const DEFAULT_EFFORT: EffortLevel = 'medium';
+
+export interface SessionResult {
+  text: string;
+  /** 實際使用的模型（取自 SDK system/init 訊息）；取不到時為 null */
+  model: string | null;
 }
 
 export interface SessionMessage {
@@ -103,14 +115,6 @@ export async function cleanupChannel(weeklyId: number, logTag?: string): Promise
   }
 }
 
-// 最近一次 query 實際使用的模型（取自 SDK system/init 訊息），供 audit log 記錄。
-// 匯入流程內 AI 呼叫是循序 await 的，讀取時即為剛完成那次呼叫的模型。
-let lastResolvedModel: string | null = null;
-
-export function getLastResolvedModel(): string | null {
-  return lastResolvedModel;
-}
-
 /**
  * 執行 Claude query 並即時串流輸出到 Supabase channel
  * 使用 includePartialMessages: true 取得 token-level streaming
@@ -118,7 +122,7 @@ export function getLastResolvedModel(): string | null {
 export async function runSessionWithStreaming(
   prompt: string,
   options: SessionStreamOptions
-): Promise<string> {
+): Promise<SessionResult> {
   const {
     weeklyId,
     model,
@@ -127,7 +131,9 @@ export async function runSessionWithStreaming(
     chunkSize = 100,
     systemPrompt,
     logTag,
+    effort = DEFAULT_EFFORT,
   } = options;
+  let resolvedModel: string | null = null;
   const logPrefix = logTag ? `[Query:${logTag}]` : '[Query]';
 
   // server 行程：經 event hub（SSE）派送；CLI 行程：取得或建立 Realtime channel（使用快取避免重複建立）
@@ -167,7 +173,7 @@ export async function runSessionWithStreaming(
   let fullText = '';
   let accumulatedText = '';
   let streamEventCount = 0;
-  // 逾時分兩段：首個內容 token 前用較寬鬆預算（Opus 冷啟動較慢），之後用較緊的
+  // 逾時分兩段：首個內容 token 前用較寬鬆預算（thinking + 長輸入 prefill 較慢），之後用較緊的
   // idle 上限。見 ai-timeout.ts 說明。可用 AI_FIRST_TOKEN_TIMEOUT_MS / AI_IDLE_TIMEOUT_MS 覆蓋。
   const timeoutConfig = resolveTimeoutConfig(process.env);
   let lastActivityTime = Date.now();
@@ -201,6 +207,7 @@ export async function runSessionWithStreaming(
         // display:'summarized' 讓 extended thinking 期間持續吐 thinking_delta，
         // 避免長 thinking 的靜默期把兩層看門狗（本檔 + SDK CLAUDE_STREAM_IDLE_TIMEOUT_MS）觸發。
         thinking: { type: 'adaptive', display: 'summarized' },
+        effort,
         // SDK 自身的 idle/總請求逾時預設 5min/10min，拉高到與 first-token 預算對齊，
         // 讓真正需要長 thinking 的解析不被 SDK 傳輸層先砍。
         env: {
@@ -228,7 +235,7 @@ export async function runSessionWithStreaming(
         console.log(`${logPrefix} init available tools:`, JSON.stringify((message as { tools?: unknown }).tools ?? []));
         const initModel = (message as { model?: unknown }).model;
         if (typeof initModel === 'string' && initModel) {
-          lastResolvedModel = initModel;
+          resolvedModel = initModel;
           console.log(`${logPrefix} model:`, initModel);
         }
       }
@@ -273,6 +280,10 @@ export async function runSessionWithStreaming(
         console.log(`${logPrefix} Result subtype:`, resultMsg.subtype);
         console.log(`${logPrefix} Stream events:`, streamEventCount);
 
+        if (resultMsg.stop_reason === 'max_tokens') {
+          // 輸出被長度上限截斷：JSON 必然不完整，明確告知而不是留給下游籠統的 parse error
+          throw new Error(`AI 輸出超過長度上限被截斷（stop_reason=max_tokens，已輸出 ${fullText.length} 字元）`);
+        }
         if (resultMsg.subtype === 'success') {
           result = resultMsg.result || fullText;
           console.log(
@@ -299,5 +310,5 @@ export async function runSessionWithStreaming(
     });
   }
 
-  return result;
+  return { text: result, model: resolvedModel };
 }

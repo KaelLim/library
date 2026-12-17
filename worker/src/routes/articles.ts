@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { randomBytes } from 'node:crypto';
 import { rewriteForDigital, generateDescription } from '../services/ai-rewriter.js';
+import { normalizeNumbers } from '../services/normalize-numbers.js';
 import { generateArticleAudio } from '../services/tts.js';
 import { compressImage } from '../services/image-compressor.js';
 import { isSupportedImage, MAX_COVER_SIZE } from '../services/book-upload.js';
@@ -62,14 +63,18 @@ export const articleRoutes: FastifyPluginAsync = async (fastify) => {
 
       const categoryName = docsArticle.category?.name || '未分類';
       const rewritten = await rewriteForDigital(docsArticle.title, docsArticle.content, docsArticle.weekly_id, categoryName);
+      // 與匯入 pipeline 相同：數字格式由程式統一正規化
+      const title = normalizeNumbers(rewritten.title).text;
+      const description = rewritten.description !== null ? normalizeNumbers(rewritten.description).text : null;
+      const content = normalizeNumbers(rewritten.content).text;
 
       await insertArticle({
         weekly_id: docsArticle.weekly_id,
         category_id: docsArticle.category_id,
         platform: 'digital',
-        title: rewritten.title,
-        description: rewritten.description,
-        content: rewritten.content,
+        title,
+        description,
+        content,
       });
 
       await insertAuditLog({
@@ -82,7 +87,8 @@ export const articleRoutes: FastifyPluginAsync = async (fastify) => {
         metadata: {
           weekly_id: docsArticle.weekly_id,
           original_title: docsArticle.title,
-          rewritten_title: rewritten.title,
+          rewritten_title: title,
+          model: rewritten.model ?? 'default',
         },
       });
 

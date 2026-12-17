@@ -102,6 +102,27 @@ export async function insertArticle(article: Omit<Article, 'id' | 'created_at' |
   return data as Article;
 }
 
+/**
+ * 刪除指定 id 的文稿（匯入失敗時回滾本次已寫入的文稿用）
+ */
+export async function deleteArticlesByIds(ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  const { error } = await getSupabase().from('articles').delete().in('id', ids);
+  if (error) throw error;
+}
+
+/**
+ * 固定分類對照表 category_id → name（AI 解析結果以此驗證並回填名稱）
+ */
+export async function getCategoryNames(): Promise<Map<number, string>> {
+  const { data, error } = await getSupabase().from('category').select('id, name');
+  if (error) throw error;
+  const map = new Map<number, string>();
+  for (const row of (data ?? []) as Array<{ id: number; name: string }>) map.set(row.id, row.name);
+  if (map.size === 0) throw new Error('category table is empty');
+  return map;
+}
+
 // =====================
 // Audit Log 操作
 // =====================
