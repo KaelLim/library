@@ -7,7 +7,7 @@ import { getServiceAccessToken } from './services/google-drive-auth.js';
 import { parseWeeklyMarkdown, generateCleanMarkdown } from './services/ai-parser.js';
 import { rewriteForDigital, generateDescription } from './services/ai-rewriter.js';
 import { normalizeNumbers } from './services/normalize-numbers.js';
-import { cleanupChannel } from './services/session-streamer.js';
+import { cleanupChannel, getLastResolvedModel } from './services/session-streamer.js';
 import { generateArticleAudio } from './services/tts.js';
 import {
   initSupabase,
@@ -273,7 +273,7 @@ export async function runImportWorker(
           metadata: {
             weekly_id: weeklyId,
             platform: 'digital',
-            model: 'opus',
+            model: getLastResolvedModel() ?? 'default',
             source_title: article.title,
             number_conversions: totalConv,
           },

@@ -28,7 +28,7 @@ type QueryMessage = QueryStreamEvent | QueryResult | { type: string };
 
 export interface SessionStreamOptions {
   weeklyId: number;
-  model?: string;
+  model?: string; // 省略 = 帳號預設模型（不寫死版本）
   allowedTools?: string[];
   maxTurns?: number; // Claude 最多來回幾次，預設 1
   chunkSize?: number; // 每多少字元廣播一次，預設 100
@@ -103,6 +103,14 @@ export async function cleanupChannel(weeklyId: number, logTag?: string): Promise
   }
 }
 
+// 最近一次 query 實際使用的模型（取自 SDK system/init 訊息），供 audit log 記錄。
+// 匯入流程內 AI 呼叫是循序 await 的，讀取時即為剛完成那次呼叫的模型。
+let lastResolvedModel: string | null = null;
+
+export function getLastResolvedModel(): string | null {
+  return lastResolvedModel;
+}
+
 /**
  * 執行 Claude query 並即時串流輸出到 Supabase channel
  * 使用 includePartialMessages: true 取得 token-level streaming
@@ -113,7 +121,7 @@ export async function runSessionWithStreaming(
 ): Promise<string> {
   const {
     weeklyId,
-    model = 'opus',
+    model,
     allowedTools = [],
     maxTurns = 1,
     chunkSize = 100,
@@ -180,7 +188,7 @@ export async function runSessionWithStreaming(
     for await (const msg of query({
       prompt: generateMessages() as any,
       options: {
-        model,
+        ...(model ? { model } : {}),
         allowedTools,
         maxTurns,
         includePartialMessages: true, // 關鍵！啟用 token-level streaming
@@ -218,6 +226,11 @@ export async function runSessionWithStreaming(
       if ((message as { type?: string; subtype?: string }).type === 'system' &&
           (message as { subtype?: string }).subtype === 'init') {
         console.log(`${logPrefix} init available tools:`, JSON.stringify((message as { tools?: unknown }).tools ?? []));
+        const initModel = (message as { model?: unknown }).model;
+        if (typeof initModel === 'string' && initModel) {
+          lastResolvedModel = initModel;
+          console.log(`${logPrefix} model:`, initModel);
+        }
       }
       updateAiActivity();
       if (message.type === 'stream_event') {

@@ -25,7 +25,6 @@ ${markdown}`;
 
   const resultText = await runSessionWithStreaming(userPrompt, {
     weeklyId,
-    model: 'opus',
     systemPrompt,
     logTag: 'parse-weekly',
   });

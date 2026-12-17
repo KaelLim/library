@@ -64,7 +64,6 @@ ${originalContent}`;
 
   const resultText = await runSessionWithStreaming(userPrompt, {
     weeklyId,
-    model: 'opus',
     systemPrompt,
     logTag: 'rewrite-for-digital',
   });
@@ -109,7 +108,6 @@ ${content.substring(0, 2000)}`;
 
   const resultText = await runSessionWithStreaming(userPrompt, {
     weeklyId: 0,
-    model: 'opus',
     systemPrompt,
     logTag: 'generate-description',
   });

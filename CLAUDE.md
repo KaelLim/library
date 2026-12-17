@@ -168,7 +168,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 
 for await (const msg of query({
   prompt: 'Your prompt',
-  options: { model: 'opus' },  // alias 自動跟著現行 Opus；不寫死版本
+  options: {},  // 不指定 model → 用帳號預設模型（worker 一律不寫死；實際模型由 session-streamer 從 init 訊息記錄）
 })) {
   if (msg.type === 'result' && (msg as any).subtype === 'success') {
     console.log((msg as any).result);
@@ -184,7 +184,6 @@ for await (const msg of query({
 for await (const msg of query({
   prompt,
   options: {
-    model: 'opus',
     maxTurns: 1,
     includePartialMessages: true,  // 啟用 token-level streaming
   },
